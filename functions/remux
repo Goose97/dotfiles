@@ -1,0 +1,69 @@
+#!/bin/zsh
+#
+# Usage: remux [-t <ext>] <file> [file2 ...]
+# Description: losslessly moves video/audio streams into a new container
+#              (no re-encode: fast, zero quality loss, same size).
+#
+#   -t <ext>  target container: mp4 (default), mov, mkv, m4v
+#
+# Examples:
+#   remux clip.mov             # clip.mov -> clip.mp4, instantly, no quality loss
+#   remux -t mkv *.mp4         # mp4s -> mkv
+#
+# Note: only works if the codecs are allowed in the target container
+#       (e.g. ProRes/PCM in .mp4 will fail). Use mov2mp4 to re-encode instead.
+#
+# Requires: ffmpeg (brew install ffmpeg)
+
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "remux: ffmpeg not found (brew install ffmpeg)" >&2
+  return 1
+fi
+
+local ext=mp4
+if [[ "$1" == -t ]]; then
+  ext="${2#.}"; shift 2
+fi
+
+if [[ $# -eq 0 || "$1" == -h || "$1" == --help ]]; then
+  echo "Usage: remux [-t mp4|mov|mkv|m4v] <file> [file2 ...]" >&2
+  return 1
+fi
+
+local f out vcodec rc=0
+local -a opts
+for f in "$@"; do
+  if [[ ! -f "$f" ]]; then
+    echo "remux: '$f' is not a valid file" >&2
+    rc=1; continue
+  fi
+
+  out="${f%.*}.$ext"
+  [[ "$out" == "$f" ]] && out="${f%.*}.remux.$ext"
+  if [[ -e "$out" ]]; then
+    echo "remux: '$out' already exists, skipping" >&2
+    rc=1; continue
+  fi
+
+  # video + audio; drop data tracks (e.g. QuickTime timecode) that break mp4
+  opts=(-map 0:v -map '0:a?' -dn -c copy)
+  case "$ext" in
+    mp4|m4v|mov)
+      opts+=(-movflags +faststart)
+      # tag HEVC as hvc1 so QuickTime / Apple devices play it
+      vcodec=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=codec_name -of csv=p=0 "$f" 2>/dev/null)
+      [[ "$vcodec" == hevc ]] && opts+=(-tag:v hvc1)
+      ;;
+    mkv)
+      opts+=(-map '0:s?')  # keep subtitles too
+      ;;
+  esac
+
+  echo "→ $f -> $out"
+  if ! ffmpeg -hide_banner -loglevel error -i "$f" "${opts[@]}" "$out"; then
+    rc=1
+    rm -f "$out"
+  fi
+done
+return $rc
