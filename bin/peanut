@@ -1,0 +1,627 @@
+#!/usr/bin/env bash
+# peanut — helpers for pancake-work.
+#
+# peanut wt — parallel coding agents in git worktrees. Run inside Rex, `new` turns the
+# current pane into nvim (60%) with claude split on the right (40%); else it opens a tab.
+#
+#   peanut wt new <task> [-r REPO] [-b BASE] [-p PROMPT | -f FILE] [--bg] [--no-agent]
+#       REPO: an alias (client, api) or a path; default: current dir
+#       BASE: default develop
+#   peanut wt ls [-w]
+#       status of every task (agent state from Rex); -w refreshes every 3s
+#   peanut wt rm <task> [-f] [-D]
+#       close claude's pane (or the task's tab), remove worktree; -f discards changes, -D also deletes the branch
+#
+# <task> is a name, or ALIAS/NAME (e.g. client/foo) when the name is used in several repos.
+# Layout: $PEANUT_ROOT/<repo>/<task> on branch $PEANUT_BRANCH_PREFIX/<task>.
+#
+# peanut release — trigger a nightly client build on GitHub Actions (target: develop)
+# and follow it in this terminal.
+#
+#   peanut release [--desktop | --mobile] [-n] [-y] [--since SHA]
+#       both by default (desktop here, mobile in a pane on the right); renames the Rex tab
+#       to the command. Desktop changelog = WORK- ids in commits since the last desktop
+#       release (--since overrides), remembered for next time; mobile = "New release".
+#       Desktop is skipped (with both) when nothing new was merged.
+#   peanut release watch [RUN_ID]
+#       follow a run (default: the last one triggered) in this terminal
+#   -n: dry run   -y: no confirmation (one prompt for both)
+#
+# When a run fails, the watch pane offers:
+#   f  fix with Claude: worktree client/release-<run> from the failed commit, claude split on the right
+#      (when that claude pane is still open, it is told about the new failure instead)
+#   b  build the fix: push agent/release-<run>, trigger the same workflow on it, keep watching
+#   r  rerun only the failed jobs     o  open the run in the browser     q  quit
+# After a fix build succeeds, it offers to open a PR into develop.
+#
+# peanut review — review a PR (or local changes) in this pane.
+#
+#   peanut review [N] [-r ALIAS]
+#       ALIAS: client, api (see PEANUT_ALIASES); default: the repo of the current dir
+#       N: check the PR out in the worktree review-N (branch agent/review-N; reused, and
+#       updated to the PR's latest commit, when it exists; remove it with
+#       `peanut wt rm review-N -D`). No N: review the uncommitted changes in place.
+#       Starts pi's review-map in a minimized floating pane named `review` (a running one
+#       for the same PR is kept; others in this tab are replaced), then turns this pane
+#       into nvim in the review's directory, running :PrReview [N] (Diffview + Gitsigns).
+#   peanut review toggle
+#       hide / show this tab's review pane (cmd+b in Rex does the same)
+set -euo pipefail
+
+PEANUT_ROOT=${PEANUT_ROOT:-$HOME/workspace/pancake-work/.worktrees}
+PEANUT_BRANCH_PREFIX=${PEANUT_BRANCH_PREFIX:-agent}
+PEANUT_BASE=${PEANUT_BASE:-develop}
+PEANUT_WORKSPACE=${PEANUT_WORKSPACE:-$HOME/workspace/pancake-work}
+# Repo aliases: alias=directory name in $PEANUT_WORKSPACE
+PEANUT_ALIASES=${PEANUT_ALIASES:-"client=pancake-work-client api=pancake-work-api"}
+PEANUT_CONFIG=${PEANUT_CONFIG:-$HOME/.config/peanut}
+# Gitignored paths NOT cloned into a new worktree (extended regex on the path).
+PEANUT_SKIP=${PEANUT_SKIP:-'(^|/)(build|target|\.aider[^/]*|\.lexical|\.expert|\.elixir_ls|\.DS_Store|\.openapi-tmp[^/]*|[^/]*\.profraw)(/|$)|^docker/data(/|$)'}
+
+die() { printf 'peanut: %s\n' "$*" >&2; exit 1; }
+say() { printf '\033[2m%s\033[0m\n' "$*" >&2; }
+need() { command -v "$1" >/dev/null || die "$1 not found"; }
+
+# ---------- state ----------
+# Per task, a small key=value file in the repo's common git dir: <git-common>/peanut/<task>
+state_dir() { echo "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)/peanut"; }
+st_get() { [ -f "$1" ] && sed -n "s/^$2=//p" "$1" | tail -1 || true; }
+st_set() { local f=$1 k=$2 v=$3; mkdir -p "$(dirname "$f")"; touch "$f"; grep -v "^$k=" "$f" > "$f.tmp" || true; printf '%s=%s\n' "$k" "$v" >> "$f.tmp"; mv "$f.tmp" "$f"; }
+
+alias_dir() { # alias -> repo dir name (or the input unchanged)
+  local kv; for kv in $PEANUT_ALIASES; do [ "${kv%%=*}" = "$1" ] && { echo "${kv#*=}"; return; }; done; echo "$1"
+}
+dir_alias() { # repo dir name -> alias (or the input unchanged)
+  local kv; for kv in $PEANUT_ALIASES; do [ "${kv#*=}" = "$1" ] && { echo "${kv%%=*}"; return; }; done; echo "$1"
+}
+
+repo_dir() { # alias -> main checkout in $PEANUT_WORKSPACE; dies on an unknown alias
+  local kv d
+  for kv in $PEANUT_ALIASES; do
+    [ "${kv%%=*}" = "$1" ] || continue
+    d="$PEANUT_WORKSPACE/${kv#*=}"; [ -d "$d" ] || die "$1 checkout not found at $d"; echo "$d"; return
+  done
+  die "unknown repo alias $1 (aliases: $(for kv in $PEANUT_ALIASES; do printf '%s\n' "${kv%%=*}"; done | paste -sd ' ' -))"
+}
+
+# Resolve <task> or <alias|repo>/<task> to its worktree path.
+find_task() {
+  local q=$1 m
+  if [[ $q == */* ]]; then
+    q="$(alias_dir "${q%%/*}")/${q#*/}"
+    [ -d "$PEANUT_ROOT/$q" ] || die "no task $q"; echo "$PEANUT_ROOT/$q"; return
+  fi
+  m=$(ls -d "$PEANUT_ROOT"/*/"$q" 2>/dev/null || true)
+  [ -n "$m" ] || die "no task named $q (see: peanut wt ls)"
+  [ "$(printf '%s\n' "$m" | wc -l)" -eq 1 ] || die "$q is ambiguous; use ALIAS/$q (e.g. client/$q)"
+  echo "$m"
+}
+task_state() { echo "$(state_dir "$1")/$(basename "$1")"; }
+
+block_alive() { [ -n "$1" ] && rex block inspect "$1" --json >/dev/null 2>&1; }
+window_alive() { [ -n "$1" ] && rex window ls --json 2>/dev/null | jq -e --arg w "$1" '[.. | objects | select(.window_id? == $w)] | length > 0' >/dev/null; }
+
+agent_status() { # -> "state<TAB>msg" from Rex's program-status record (Claude reports it)
+  local b=$1
+  block_alive "$b" || { printf 'closed\t'; return; }
+  rex block call -b "$b" program_status 2>/dev/null | jq -r '
+    ([.records[] | select(.id == null)][0] // .records[0]) as $r
+    | if $r then "\($r.state)\t\($r.msg // "" | @base64d? // "")" else "-\t" end' 2>/dev/null || printf '?\t'
+}
+
+# ---------- seeding ----------
+# Clone (APFS copy-on-write, near free) the main checkout's gitignored files:
+# .env, deps, _build, .dart_tool, generated code... so the agent can build immediately.
+seed() {
+  local main=$1 wt=$2 n=0 entry p
+  while IFS= read -r -d '' entry; do
+    [[ $entry == '!! '* ]] || continue
+    p=${entry#!! }; p=${p%/}
+    [[ $p =~ $PEANUT_SKIP ]] && continue
+    [ -e "$wt/$p" ] && continue
+    mkdir -p "$(dirname "$wt/$p")"
+    cp -cRp "$main/$p" "$wt/$p" 2>/dev/null || cp -Rp "$main/$p" "$wt/$p"
+    n=$((n + 1))
+  done < <(git -C "$main" status --porcelain --ignored -z)
+  say "cloned $n ignored paths from $main"
+}
+
+# prepare_wt <main> <wt>: make a fresh worktree buildable (ignored files, mise, per-repo setup)
+prepare_wt() {
+  local main=$1 wt=$2 name; name=$(basename "$main")
+  seed "$main" "$wt"
+  [ -f "$wt/mise.toml" ] && command -v mise >/dev/null && mise trust -q "$wt" 2>/dev/null || true
+  [ -x "$PEANUT_CONFIG/setup/$name.sh" ] && { say "running setup/$name.sh"; (cd "$wt" && "$PEANUT_CONFIG/setup/$name.sh"); }
+  return 0
+}
+
+agent_prompt() { # appended to the worker's system prompt
+  local wt=$1 branch=$2 base=$3 main=$4
+  if [ -f "$PEANUT_CONFIG/agent-prompt.md" ]; then
+    sed -e "s#{{worktree}}#$wt#g" -e "s#{{branch}}#$branch#g" -e "s#{{base}}#$base#g" -e "s#{{main}}#$main#g" "$PEANUT_CONFIG/agent-prompt.md"
+    return
+  fi
+  cat <<EOF
+You are one of several agents working in parallel. You work in an isolated git worktree at $wt on branch $branch, created from $base.
+- Edit files only inside $wt. The main checkout at $main and other worktrees belong to the user and other agents.
+- When the task is done and verified, commit it on $branch in small logical commits. Do not push, open PRs or merge unless asked.
+- End with a short summary: what changed, how you verified it, and anything left open or needing a decision.
+EOF
+}
+
+split_agent() { # split_agent <editor-block> <wt> <focus> <claude args...> -> agent block id
+  local editor=$1 wt=$2 focus=$3; shift 3
+  local repo task; repo=$(basename "$(dirname "$wt")"); task=$(basename "$wt")
+  rex split -b "$editor" --split=right --ratio 40 -c "$wt" --focus="$focus" --label claude \
+    --env PEANUT_TASK="$repo/$task" --json \
+    -- sh -c 'claude "$@"; exec "${SHELL:-/bin/zsh}" -l' peanut-agent -n "$(dir_alias "$repo"):$task" "$@" \
+    | jq -r '.block_ids[0]'
+}
+
+open_tab() { # open_tab <wt> <focus> <claude args...> -> new tab: nvim 60% left, claude 40% right
+  local wt=$1 focus=$2; shift 2
+  local repo task st label created editor agent win
+  repo=$(basename "$(dirname "$wt")"); task=$(basename "$wt"); st=$(task_state "$wt")
+  label="$(dir_alias "$repo"):$task"
+  # nvim drops back to a login shell when it exits, so the pane stays usable.
+  created=$(rex window new "$label" -c "$wt" --focus="$focus" --env PEANUT_TASK="$repo/$task" --json \
+    -- sh -c 'nvim; exec "${SHELL:-/bin/zsh}" -l')
+  editor=$(jq -r '.block_ids[0]' <<<"$created"); win=$(jq -r '.window_id' <<<"$created")
+  agent=$(split_agent "$editor" "$wt" "$focus" "$@")
+  st_set "$st" mode tab; st_set "$st" window "$win"; st_set "$st" editor "$editor"; st_set "$st" agent "$agent"
+  echo "$label  tab=$win"
+}
+
+# ---------- commands ----------
+cmd_new() {
+  local task="" repo="" base="" prompt="" focus=true agent=1
+  while [ $# -gt 0 ]; do case $1 in
+    -r|--repo) repo=$2; shift 2;;
+    -b|--base) base=$2; shift 2;;
+    -p|--prompt) prompt=$2; shift 2;;
+    -f|--file) prompt=$(cat "$2"); shift 2;;
+    --bg) focus=false; shift;;
+    --no-agent) agent=0; shift;;
+    -*) die "unknown option $1";;
+    *) [ -z "$task" ] && task=$1 || die "unexpected $1"; shift;;
+  esac; done
+  [ -n "$task" ] || die "usage: peanut wt new <task> [-r repo] [-b base] [-p prompt|-f file] [--bg] [--no-agent]"
+  [[ $task =~ ^[A-Za-z0-9._-]+$ ]] || die "task name: letters, digits, . _ - only"
+  # Main checkout of the repo (works from inside any of its worktrees too).
+  local from=$PWD main
+  if [ -n "$repo" ]; then
+    from=$repo
+    [ -d "$PEANUT_WORKSPACE/$(alias_dir "$repo")" ] && from="$PEANUT_WORKSPACE/$(alias_dir "$repo")"
+    [ -d "$from" ] || die "unknown repo $repo (aliases: $PEANUT_ALIASES)"
+  fi
+  main=$(git -C "$from" worktree list --porcelain | sed -n '1s/^worktree //p') || die "not a git repo: $from"
+  local name; name=$(basename "$main")
+  local wt="$PEANUT_ROOT/$name/$task" branch="$PEANUT_BRANCH_PREFIX/$task"
+  [ -e "$wt" ] && die "$wt already exists"
+  base=${base:-$PEANUT_BASE}
+  git -C "$main" rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "base $base not found in $name"
+  mkdir -p "$PEANUT_ROOT/$name"
+  if git -C "$main" show-ref --verify --quiet "refs/heads/$branch"; then
+    say "reusing existing branch $branch"; git -C "$main" worktree add -q "$wt" "$branch"
+  else
+    git -C "$main" worktree add -q -b "$branch" "$wt" "$base"
+  fi
+  local st; st=$(task_state "$wt")
+  st_set "$st" base "$base"; st_set "$st" branch "$branch"; st_set "$st" main "$main"
+  prepare_wt "$main" "$wt"
+  echo "$wt  ($branch from $base)"
+  if [ $agent = 1 ]; then
+    local args=(--append-system-prompt "$(agent_prompt "$wt" "$branch" "$base" "$main")")
+    [ -n "$prompt" ] && args+=("$prompt")
+    if [ -n "${REX_BLOCK:-}" ] && block_alive "$REX_BLOCK"; then
+      # Take over the pane `peanut` was typed in: claude 40% on the right, this pane becomes nvim.
+      local agentb; agentb=$(split_agent "$REX_BLOCK" "$wt" "$focus" "${args[@]}")
+      st_set "$st" mode pane; st_set "$st" editor "$REX_BLOCK"; st_set "$st" agent "$agentb"
+      cd "$wt" && exec nvim
+    else
+      open_tab "$wt" "$focus" "${args[@]}"
+    fi
+  fi
+}
+
+cmd_ls() {
+  local watch=0; [ "${1:-}" = -w ] && watch=1
+  if [ $watch = 1 ]; then
+    while :; do local out; out=$(cmd_ls 2>&1); clear; date '+%H:%M:%S'; echo "$out"; sleep 3; done
+  fi
+  local wt any=0
+  printf '\033[1m%-34s %-9s %-7s %-6s %s\033[0m\n' TASK AGENT AHEAD DIRTY NOTE
+  for wt in "$PEANUT_ROOT"/*/*; do
+    [ -d "$wt" ] || continue; any=1
+    local st base agent ahead dirty s state msg color
+    st=$(task_state "$wt"); base=$(st_get "$st" base); agent=$(st_get "$st" agent)
+    ahead=$(git -C "$wt" rev-list --count "$base..HEAD" 2>/dev/null || echo '?')
+    dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    s=$(agent_status "$agent"); state=${s%%$'\t'*}; msg=${s#*$'\t'}
+    case $state in
+      working) color=33;; blocked) color='1;31';; idle|done) color=32;; error) color=31;; *) color=2;;
+    esac
+    printf '%-34s \033[%sm%-9s\033[0m %-7s %-6s %s\n' "$(dir_alias "$(basename "$(dirname "$wt")")")/$(basename "$wt")" \
+      "$color" "$state" "+$ahead" "$dirty" "${msg:0:70}"
+  done
+  [ $any = 1 ] || echo "(no tasks — peanut wt new <task> -p '...')"
+}
+
+cmd_rm() {
+  local q="" force=0 delbranch=0
+  while [ $# -gt 0 ]; do case $1 in -f) force=1;; -D) delbranch=1;; *) q=$1;; esac; shift; done
+  local wt st main branch base win agent mode; wt=$(find_task "${q:?task}"); st=$(task_state "$wt")
+  main=$(st_get "$st" main); branch=$(st_get "$st" branch); base=$(st_get "$st" base)
+  win=$(st_get "$st" window); agent=$(st_get "$st" agent); mode=$(st_get "$st" mode)
+  if [ $force = 0 ]; then
+    [ -z "$(git -C "$wt" status --porcelain)" ] || die "$wt has uncommitted changes (use -f to discard)"
+  fi
+  if [ "$mode" = tab ]; then
+    window_alive "$win" && rex window close "$win" >/dev/null || true
+  else # pane mode: the editor pane is the user's own; close only the claude pane
+    block_alive "$agent" && rex block close "$agent" >/dev/null || true
+  fi
+  if [ $force = 1 ]; then git -C "$main" worktree remove --force "$wt"; else git -C "$main" worktree remove "$wt"; fi
+  rm -f "$st"
+  rmdir "$(dirname "$wt")" 2>/dev/null || true
+  if [ $delbranch = 1 ]; then git -C "$main" branch -D "$branch"
+  else
+    local n; n=$(git -C "$main" rev-list --count "$base..$branch" 2>/dev/null || echo 0)
+    echo "removed $wt; kept branch $branch ($n commits beyond $base)"
+  fi
+}
+
+# ---------- release ----------
+PEANUT_RELEASE_REPO=${PEANUT_RELEASE_REPO:-pancake-vn/pancake-work-client}
+PEANUT_RELEASE_BRANCH=${PEANUT_RELEASE_BRANCH:-develop}
+PEANUT_STATE=${PEANUT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/peanut}
+# Commit of the desktop release before peanut started tracking it.
+PEANUT_DESKTOP_SINCE=${PEANUT_DESKTOP_SINCE:-b345175f298d6ede024e94f12a89ef17ec89699e}
+
+client_dir() { repo_dir client; }
+quiet_fetch() { git -C "$1" -c gc.auto=0 -c maintenance.auto=false fetch -q origin "${@:2}"; }
+workflow_of() { case $1 in desktop) echo "Build and release Desktop app";; mobile) echo "Build and release Mobile app";; *) die "unknown kind $1";; esac; }
+run_state() { echo "$PEANUT_STATE/runs/$1"; }
+notify() { # notify <title> <message>: macOS notification + bell
+  printf '\a'
+  osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 1 of a)' -e 'end run' "$1" "$2" >/dev/null 2>&1 || true
+}
+
+# pstatus <state> [msg] [extra pairs]: Rex/OSC 7501 program status for this terminal
+# (tab spinner while working, marks when blocked/done/error). No-op without a tty.
+pstatus() {
+  local pairs="state=$1:app=peanut-release" m=${2:-}
+  [ -n "$m" ] && pairs+=":msg=$(printf '%s' "${m:0:300}" | tr -d '[:cntrl:]' | base64 | tr -d '\n')"
+  [ -n "${3:-}" ] && pairs+=":$3"
+  { printf '\033]7501;%s\033\\' "$pairs" > /dev/tty; } 2>/dev/null || true
+}
+
+# status_poller <run-id> <label>: report progress (completed steps) and the current step while a run goes
+status_poller() {
+  local id=$1 label=$2 max=0 line st pct now
+  while :; do
+    line=$(gh run view "$id" -R "$PEANUT_RELEASE_REPO" --json status,jobs --jq '
+      ([.jobs[].steps[]]) as $s | ($s|length) as $t | ([$s[]|select(.status=="completed")]|length) as $d
+      | ([.jobs[]|select(.status=="in_progress")][0]) as $j
+      | "\(.status)\t\(if $t>0 then ($d*100/$t|floor) else 0 end)\t\(if $j then $j.name + (([$j.steps[]|select(.status=="in_progress")][0].name) as $st | if $st then " · " + $st else "" end) else "" end)"' 2>/dev/null) || { sleep 30; continue; }
+    IFS=$'\t' read -r st pct now <<<"$line"
+    [ "$st" = completed ] && return
+    [ "${pct:-0}" -gt $max ] && max=$pct # new jobs add steps; never go backwards
+    pstatus working "$label: ${now:-$st}" "progress=$max"
+    sleep 20
+  done
+}
+
+# dispatch <kind> <target> <changelog> -> prints the new run's id
+dispatch() {
+  local kind=$1 target=$2 changelog=$3 workflow me since id i
+  workflow=$(workflow_of "$kind")
+  me=$(gh api user --jq .login) || die "gh is not logged in"
+  since=$(( $(date -u +%s) - 10 ))
+  gh workflow run "$workflow" -R "$PEANUT_RELEASE_REPO" --ref "$PEANUT_RELEASE_BRANCH" \
+    -f release_channel=nightly -f target="$target" -f changelog="$changelog" >&2
+  for i in $(seq 30); do # the run shows up a few seconds after the dispatch
+    sleep 2
+    id=$(gh run list -R "$PEANUT_RELEASE_REPO" -w "$workflow" -e workflow_dispatch -u "$me" -L 10 \
+      --json databaseId,createdAt --jq "[.[] | select((.createdAt | fromdateiso8601) >= $since)] | sort_by(.createdAt) | last | .databaseId // empty")
+    [ -n "$id" ] && break
+  done
+  [ -n "$id" ] || die "triggered, but the run did not show up; see: gh run list -R $PEANUT_RELEASE_REPO -w \"$workflow\""
+  local rs; rs=$(run_state "$id")
+  st_set "$rs" kind "$kind"; st_set "$rs" target "$target"; st_set "$rs" changelog "$changelog"
+  echo "$id" > "$PEANUT_STATE/last-run"
+  echo "$id"
+}
+
+# desktop_changelog <since> -> sets DESKTOP_HEAD, DESKTOP_CHANGELOG; fails with a reason
+desktop_changelog() {
+  local since=$1 main last_file="$PEANUT_STATE/desktop-last-commit"
+  main=$(client_dir); need rg
+  quiet_fetch "$main" "$PEANUT_RELEASE_BRANCH" || die "git fetch failed"
+  DESKTOP_HEAD=$(git -C "$main" rev-parse "origin/$PEANUT_RELEASE_BRANCH")
+  [ -n "$since" ] || since=$(cat "$last_file" 2>/dev/null || true)
+  since=${since:-$PEANUT_DESKTOP_SINCE}
+  git -C "$main" rev-parse --verify --quiet "$since^{commit}" >/dev/null || die "commit $since not found in $main"
+  if [ "$(git -C "$main" rev-parse "$since")" = "$DESKTOP_HEAD" ]; then
+    say "desktop: nothing new on $PEANUT_RELEASE_BRANCH since ${since:0:10}"; return 1
+  fi
+  DESKTOP_CHANGELOG=$(git -C "$main" log "$since...$DESKTOP_HEAD" --oneline | rg -o -e '\bWORK-\d+' | awk '!seen[$0]++' | paste -sd ' ' -)
+  if [ -z "$DESKTOP_CHANGELOG" ]; then
+    say "desktop: no WORK- ids in commits ${since:0:10}...${DESKTOP_HEAD:0:10}"; return 1
+  fi
+  say "desktop: commits ${since:0:10}...${DESKTOP_HEAD:0:10} ($(git -C "$main" rev-list --count "$since...$DESKTOP_HEAD") commits)"
+}
+
+cmd_release() {
+  [ "${1:-}" = watch ] && { shift; cmd_release_watch "$@"; return; }
+  local dry=0 yes=0 since="" kinds=() label=release
+  while [ $# -gt 0 ]; do case $1 in
+    --desktop) kinds+=(desktop); shift;;
+    --mobile) kinds+=(mobile); shift;;
+    -n|--dry-run) dry=1; shift;;
+    -y|--yes) yes=1; shift;;
+    --since) since=$2; shift 2;;
+    *) die "usage: peanut release [--desktop|--mobile] [-n] [-y] [--since SHA] | watch [RUN_ID]";;
+  esac; done
+  [ ${#kinds[@]} = 1 ] && label="release --${kinds[0]}"
+  [ ${#kinds[@]} -gt 0 ] || kinds=(desktop mobile)
+  need gh
+  local kind todo=() changelogs=()
+  for kind in "${kinds[@]}"; do
+    case $kind in
+      desktop)
+        if desktop_changelog "$since"; then todo+=(desktop); changelogs+=("$DESKTOP_CHANGELOG")
+        elif [ ${#kinds[@]} = 1 ]; then die "nothing to release"
+        else say "skipping desktop"; fi;;
+      mobile) todo+=(mobile); changelogs+=("New release");;
+    esac
+  done
+  local i
+  for i in "${!todo[@]}"; do
+    printf '%s @ %s (nightly)\n  changelog: %s\n' "$(workflow_of "${todo[$i]}")" "$PEANUT_RELEASE_BRANCH" "${changelogs[$i]}"
+  done
+  [ $dry = 1 ] && return
+  if [ $yes = 0 ]; then
+    pstatus blocked "trigger ${todo[*]} nightly?" kind=permission
+    local ans; read -r -p "trigger? [y/N] " ans </dev/tty; [[ $ans == [yY]* ]] || { pstatus idle; die "aborted"; }
+  fi
+  pstatus working "triggering ${todo[*]}"
+  local ids=()
+  for i in "${!todo[@]}"; do
+    ids+=("$(dispatch "${todo[$i]}" "$PEANUT_RELEASE_BRANCH" "${changelogs[$i]}")")
+    echo "${todo[$i]} run ${ids[$i]}: https://github.com/$PEANUT_RELEASE_REPO/actions/runs/${ids[$i]}"
+    if [ "${todo[$i]}" = desktop ]; then
+      echo "$DESKTOP_HEAD" > "$PEANUT_STATE/desktop-last-commit"
+      say "saved ${DESKTOP_HEAD:0:10} as the last desktop release"
+    fi
+  done
+  local inrex=0; command -v rex >/dev/null && [ -n "${REX_BLOCK:-}" ] && block_alive "$REX_BLOCK" && inrex=1
+  [ $inrex = 1 ] && rex window rename "$label" >/dev/null 2>&1 || true
+  if [ ${#ids[@]} -gt 1 ]; then
+    if [ $inrex = 1 ]; then # the other run gets its own pane on the right of this one
+      local self; self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+      rex split -b "$REX_BLOCK" --split=right --ratio 50 -c "$(client_dir)" --focus=false --label "release:${todo[1]}" \
+        -- sh -c '"$0" release watch "$1"; exec "${SHELL:-/bin/zsh}" -l' "$self" "${ids[1]}" >/dev/null
+    else
+      say "follow the ${todo[1]} run elsewhere: peanut release watch ${ids[1]}"
+    fi
+  fi
+  cmd_release_watch "${ids[0]}"
+}
+
+# fix_with_claude <run-id> <fix-task>: worktree + claude pane next to this one, or brief the live claude
+fix_with_claude() {
+  local id=$1 task=$2 url="https://github.com/$PEANUT_RELEASE_REPO/actions/runs/$1"
+  local main wt st agent rs kind target sha msg
+  main=$(client_dir); wt="$PEANUT_ROOT/$(basename "$main")/$task"; st=$(state_dir "$main")/$task
+  rs=$(run_state "$id"); kind=$(st_get "$rs" kind); target=$(st_get "$rs" target)
+  msg="The GitHub Actions run $url ($(workflow_of "$kind"), target $target) failed. Inspect it with \`gh run view $id -R $PEANUT_RELEASE_REPO\` and \`gh run view $id -R $PEANUT_RELEASE_REPO --log-failed\` (the logs are long: grep them, don't dump them). Find the root cause and fix it in this worktree. If the failure is not in our code (runner, network, signing or store credentials, a flaky step), change nothing: say so and recommend rerunning the failed jobs. Verify what you can locally (flutter analyze, or the failing step's command). Commit the fix. Don't push or trigger builds: the user rebuilds from the watch pane on the left."
+  agent=$(st_get "$st" agent)
+  if [ -d "$wt" ] && block_alive "$agent"; then
+    rex send -b "$agent" "The build failed again. $msg" && rex send-key -b "$agent" enter >/dev/null
+    rex focus "$agent" >/dev/null 2>&1 || true
+    say "told claude in $task about run $id"; return
+  fi
+  if [ ! -d "$wt" ]; then
+    sha=$(gh run view "$id" -R "$PEANUT_RELEASE_REPO" --json headSha --jq .headSha)
+    # The run builds `target` with the workflow from develop; start from what it built.
+    quiet_fetch "$main" "$target" 2>/dev/null || true
+    if [ "$target" != "$PEANUT_RELEASE_BRANCH" ]; then sha=$(git -C "$main" rev-parse "origin/$target" 2>/dev/null || echo "$target"); fi
+    quiet_fetch "$main" "$sha" 2>/dev/null || true
+    (cmd_new "$task" -r client -b "$sha" --no-agent) || return 1
+  fi
+  local branch base; branch=$(st_get "$st" branch); base=$(st_get "$st" base)
+  [ -n "${REX_BLOCK:-}" ] || die "not in Rex: start claude yourself in $wt"
+  agent=$(split_agent "$REX_BLOCK" "$wt" true --append-system-prompt "$(agent_prompt "$wt" "$branch" "$base" "$main")" "$msg")
+  st_set "$st" mode pane; st_set "$st" editor "$REX_BLOCK"; st_set "$st" agent "$agent"
+  say "claude is on it in $wt ($branch)"
+}
+
+cmd_release_watch() {
+  local id=${1:-$(cat "$PEANUT_STATE/last-run" 2>/dev/null || true)}
+  [ -n "$id" ] || die "usage: peanut release watch RUN_ID"
+  need gh
+  local first=$id rs kind changelog task main st
+  rs=$(run_state "$id"); kind=$(st_get "$rs" kind); changelog=$(st_get "$rs" changelog)
+  task=$(st_get "$rs" fix); task=${task:-release-$first}
+  if [ -z "$kind" ]; then # a run peanut didn't trigger: read it from GitHub
+    local info; info=$(gh run view "$id" -R "$PEANUT_RELEASE_REPO" --json workflowName,headBranch)
+    case $(jq -r .workflowName <<<"$info") in *Desktop*) kind=desktop;; *Mobile*) kind=mobile;; *) die "run $id is not a desktop/mobile release";; esac
+    st_set "$rs" kind "$kind"; st_set "$rs" target "$(jq -r .headBranch <<<"$info")"
+  fi
+  main=$(client_dir)
+  while :; do
+    local url="https://github.com/$PEANUT_RELEASE_REPO/actions/runs/$id" target conclusion
+    rs=$(run_state "$id"); target=$(st_get "$rs" target)
+    printf '\033]0;release %s #%s\007' "${kind:-?}" "$id"
+    printf '\033[1m%s\033[0m  target=%s\n%s\n\n' "$(workflow_of "${kind:-desktop}")" "${target:-?}" "$url"
+    local label="$kind build #$id"
+    pstatus working "$label"
+    status_poller "$id" "$label" & local poller=$!
+    gh run watch "$id" -R "$PEANUT_RELEASE_REPO" -i 15 || true
+    kill $poller 2>/dev/null || true; wait $poller 2>/dev/null || true
+    conclusion=$(gh run view "$id" -R "$PEANUT_RELEASE_REPO" --json conclusion --jq .conclusion)
+    if [ "$conclusion" = success ]; then
+      notify "✅ $kind build passed" "run $id ($target)"
+      printf '\n\033[32m✓ run %s passed\033[0m\n' "$id"
+      pstatus done "$kind build #$id passed"
+      if [ -n "$target" ] && [ "$target" != "$PEANUT_RELEASE_BRANCH" ]; then
+        local ans; read -r -p "open a PR from $target into $PEANUT_RELEASE_BRANCH? [y/N] " ans
+        [[ $ans == [yY]* ]] && (cd "$PEANUT_ROOT/$(basename "$main")/$task" && gh pr create -R "$PEANUT_RELEASE_REPO" --base "$PEANUT_RELEASE_BRANCH" --head "$target" --fill)
+      fi
+      return 0
+    fi
+    notify "❌ $kind build ${conclusion:-failed}" "run $id: f fix with Claude · r rerun · b build fix"
+    printf '\n\033[1;31m✗ run %s: %s\033[0m\n' "$id" "${conclusion:-failed}"
+    gh run view "$id" -R "$PEANUT_RELEASE_REPO" 2>/dev/null | sed -n '/^JOBS/,$p' | head -30
+    pstatus blocked "$kind build #$id ${conclusion:-failed}: f fix · b build fix · r rerun" kind=question
+    while :; do
+      local key
+      printf '\n[f]ix with Claude  [b]uild the fix  [r]erun failed jobs  [o]pen  [q]uit > '
+      read -r -n 1 key; echo
+      case $key in
+        f) if fix_with_claude "$id" "$task"; then
+             st_set "$(run_state "$id")" fix "$task"
+             pstatus idle "$kind build #$id failed; Claude is fixing it (b to build the fix)"
+           else say "could not start the fix"; fi;;
+        r) gh run rerun "$id" -R "$PEANUT_RELEASE_REPO" --failed && sleep 5 && break;;
+        o) open "$url";;
+        b)
+          local wt="$PEANUT_ROOT/$(basename "$main")/$task" branch base n
+          [ -d "$wt" ] || { say "no fix yet: press f first"; continue; }
+          st=$(task_state "$wt"); branch=$(st_get "$st" branch); base=$(st_get "$st" base)
+          [ -z "$(git -C "$wt" status --porcelain)" ] || { say "$wt has uncommitted changes"; continue; }
+          n=$(git -C "$wt" rev-list --count "$base..HEAD")
+          [ "$n" -gt 0 ] || { say "no commits on $branch yet"; continue; }
+          git -C "$wt" push -q -u origin "$branch" || continue
+          id=$(dispatch "$kind" "$branch" "$changelog") || continue
+          st_set "$(run_state "$id")" fix "$task"
+          break;;
+        q) pstatus error "$kind build #$id ${conclusion:-failed}"; return 1;;
+      esac
+    done
+    echo
+  done
+}
+
+# ---------- review ----------
+PEANUT_REVIEW_AGENT=${PEANUT_REVIEW_AGENT:-pi}
+# Floating pane position, [x, y, w, h] as fractions of the tab.
+PEANUT_REVIEW_BOUNDS=${PEANUT_REVIEW_BOUNDS:-[0.08,0.06,0.84,0.88]}
+
+in_rex() { command -v rex >/dev/null && [ -n "${REX_BLOCK:-}" ] && block_alive "$REX_BLOCK"; }
+# This tab's `review` blocks.
+review_blocks() {
+  local win=$1
+  rex block ls --json | jq -r --arg w "$win" '.blocks[] | select(.label == "review" and .window_id == $w) | .block_id'
+}
+
+cmd_review() {
+  [ "${1:-}" = toggle ] && { shift; cmd_review_toggle; return; }
+  local num="" repo=""
+  while [ $# -gt 0 ]; do case $1 in
+    -r|--repo) repo=$2; shift 2;;
+    -*) die "usage: peanut review [N] [-r alias] | toggle";;
+    *) [ -z "$num" ] && num=${1#\#} || die "unexpected $1"; shift;;
+  esac; done
+  [ -z "$num" ] || [[ $num =~ ^[0-9]+$ ]] || die "not a PR number: $num"
+  local from=$PWD main
+  [ -z "$repo" ] || from=$(repo_dir "$repo")
+  main=$(git -C "$from" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+  [ -n "$main" ] || die "not a git repo: $from"
+
+  local dir skill st=""
+  if [ -z "$num" ]; then # local changes only exist in this checkout: review them in place
+    dir=$(git -C "$from" rev-parse --show-toplevel); skill="/skill:review-map --local"
+  else
+    need gh
+    local base task="review-$num" branch
+    base=$(cd "$main" && gh pr view "$num" --json baseRefName --jq .baseRefName) || die "PR #$num not found"
+    dir="$PEANUT_ROOT/$(basename "$main")/$task"; branch="$PEANUT_BRANCH_PREFIX/$task"
+    quiet_fetch "$main" "$base" || die "git fetch origin $base failed"
+    if [ -d "$dir" ]; then
+      if [ -n "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; then
+        say "$dir has uncommitted changes: not updating it to the PR's latest commit"
+      else
+        say "updating $dir to #$num's latest commit"
+        (cd "$dir" && gh pr checkout "$num" -b "$branch") || die "gh pr checkout $num failed in $dir"
+      fi
+    else
+      say "checking out #$num in $dir (base: $base)"
+      mkdir -p "$(dirname "$dir")"
+      git -C "$main" worktree add -q --detach "$dir" "origin/$base"
+      (cd "$dir" && gh pr checkout "$num" -b "$branch") \
+        || { git -C "$main" worktree remove --force "$dir"; die "gh pr checkout $num failed"; }
+      st=$(task_state "$dir")
+      st_set "$st" base "origin/$base"; st_set "$st" branch "$branch"; st_set "$st" main "$main"
+      prepare_wt "$main" "$dir"
+    fi
+    st=$(task_state "$dir")
+    skill="/skill:review-map $num"
+  fi
+
+  if in_rex; then
+    local me sess win b agent="" out
+    me=$(rex whoami --json); sess=$(jq -r .session_id <<<"$me"); win=$(jq -r .window_id <<<"$me")
+    [ -z "$st" ] || agent=$(st_get "$st" agent)
+    if block_alive "$agent"; then # keep a running pi (and its conversation) if it is in this tab
+      if [ "$(rex block inspect "$agent" --json | jq -r .block.window_id)" = "$win" ]; then
+        say "review-map for #$num is already running in the 'review' pane"
+      else
+        rex block close "$agent" >/dev/null 2>&1 || true; agent=""
+      fi
+    else agent=""; fi
+    for b in $(review_blocks "$win"); do [ "$b" = "$agent" ] || rex block close "$b" >/dev/null 2>&1 || true; done
+    if [ -z "$agent" ]; then
+      out=$(rex api call -s "$sess" session.new_layer "$(jq -nc --arg w "$win" --arg cwd "$dir" --arg agent "$PEANUT_REVIEW_AGENT" \
+        --arg skill "$skill" --argjson bounds "$PEANUT_REVIEW_BOUNDS" \
+        '{window_id: $w, bounds: $bounds, focus: false,
+          layout: {block: {flavor: "com.superlogical.terminal.shell", label: "review",
+                           options: {command: [$agent, $skill], cwd: $cwd, interactive: true}}}}')") \
+        || die "could not open the review pane"
+      agent=$(jq -r '.block_ids[0]' <<<"$out")
+      rex api call -s "$sess" session.set_layer_state "$(jq -c '{layer_id, state: "minimized"}' <<<"$out")" >/dev/null || true
+      say "review-map started in the minimized 'review' pane (cmd+b or peanut review toggle shows it)"
+    fi
+    if [ -n "$st" ]; then st_set "$st" mode pane; st_set "$st" editor "$REX_BLOCK"; st_set "$st" agent "$agent"; fi
+  else
+    say "not in Rex: run \`$PEANUT_REVIEW_AGENT '$skill'\` in $dir yourself"
+  fi
+  cd "$dir" && exec nvim +"PrReview${num:+ $num}"
+}
+
+cmd_review_toggle() {
+  in_rex || die "not in Rex"
+  local me sess win b layer
+  me=$(rex whoami --json); sess=$(jq -r .session_id <<<"$me"); win=$(jq -r .window_id <<<"$me")
+  b=$(review_blocks "$win" | head -1)
+  [ -n "$b" ] || die "no review pane in this tab (start one: peanut review [N])"
+  layer=$(rex api call -s "$sess" session.view | jq -c --arg b "$b" \
+    '[.. | objects | select(.kind? == "floating" and any(.blocks[]?; .block_id == $b))][0] // empty | {id: .layer_id, state: (.state // "normal")}')
+  [ -n "$layer" ] || die "the review pane is not floating"
+  if [ "$(jq -r .state <<<"$layer")" = minimized ]; then
+    rex api call -s "$sess" session.set_layer_state "$(jq -c '{layer_id: .id, state: "normal", focus: true}' <<<"$layer")" >/dev/null
+  else
+    rex api call -s "$sess" session.set_layer_state "$(jq -c '{layer_id: .id, state: "minimized"}' <<<"$layer")" >/dev/null
+  fi
+}
+
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//p;}' "$0"; }
+
+cmd_wt() {
+  need rex; need jq; need git
+  case ${1:-help} in
+    new) shift; cmd_new "$@";;
+    ls|list|status) shift; cmd_ls "$@";;
+    rm|done) shift; cmd_rm "$@";;
+    root) echo "$PEANUT_ROOT";;
+    *) usage;;
+  esac
+}
+
+case ${1:-help} in
+  wt) shift; cmd_wt "$@";;
+  release) shift; need git; cmd_release "$@";;
+  review) shift; need git; need jq; cmd_review "$@";;
+  *) usage;;
+esac
