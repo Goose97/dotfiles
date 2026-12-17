@@ -11,6 +11,9 @@
 #       status of every task (agent state from Rex); -w refreshes every 3s
 #   peanut wt rm <task> [-f] [-D]
 #       close claude's pane (or the task's tab), remove worktree; -f discards changes, -D also deletes the branch
+#   peanut wt switch [task]
+#       cd into a task's worktree (fzf picker when no task, or when it matches none exactly).
+#       Prints the path; the zsh `peanut`/`pn` function (zsh/peanut.zsh) does the cd.
 #
 # <task> is a name, or ALIAS/NAME (e.g. client/foo) when the name is used in several repos.
 # Layout: $PEANUT_ROOT/<repo>/<task> on branch $PEANUT_BRANCH_PREFIX/<task>.
@@ -46,6 +49,11 @@
 #       into nvim in the review's directory, running :PrReview [N] (Diffview + Gitsigns).
 #   peanut review toggle
 #       hide / show this tab's review pane (cmd+b in Rex does the same)
+#   peanut review open [N] [-r ALIAS]
+#       open review-map's page in the browser (restarts its local server when it has
+#       stopped, so editor chips work). N: that PR; else the review of the current dir
+#       (review-N worktree, or local changes on its branch); else the repo's latest review.
+#       Rex: "Review: Open Map" in the command palette does the same for the focused pane.
 set -euo pipefail
 
 PEANUT_ROOT=${PEANUT_ROOT:-$HOME/workspace/pancake-work/.worktrees}
@@ -126,10 +134,31 @@ seed() {
   say "cloned $n ignored paths from $main"
 }
 
+# repoint_env <main> <wt>: in the worktree's cloned .env files, paths into the main checkout
+# (e.g. NVIM_LISTEN_ADDRESS=<main>/.nvim.sock) point into the worktree instead, so its nvim
+# and review-map's editor chips use the worktree's own socket.
+repoint_env() {
+  local main=$1 wt=$2 f
+  for f in "$wt"/.env "$wt"/.env.*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -qF "$main" "$f" || continue
+    MAIN=$main WT=$wt perl -pi -e 's/\Q$ENV{MAIN}\E(?=[\/\x27"\s]|$)/$ENV{WT}/g' "$f"
+    say "pointed $(basename "$f") at the worktree"
+  done
+}
+
+# load_env <dir>: load <dir>'s mise env (its .env) into this shell. A `cd` in a script
+# doesn't run mise's hook, so without it nvim would keep the caller's NVIM_LISTEN_ADDRESS.
+load_env() {
+  command -v mise >/dev/null || return 0
+  local e; e=$(cd "$1" && mise env -s bash 2>/dev/null) || return 0
+  eval "$e"
+}
+
 # prepare_wt <main> <wt>: make a fresh worktree buildable (ignored files, mise, per-repo setup)
 prepare_wt() {
   local main=$1 wt=$2 name; name=$(basename "$main")
   seed "$main" "$wt"
+  repoint_env "$main" "$wt"
   [ -f "$wt/mise.toml" ] && command -v mise >/dev/null && mise trust -q "$wt" 2>/dev/null || true
   [ -x "$PEANUT_CONFIG/setup/$name.sh" ] && { say "running setup/$name.sh"; (cd "$wt" && "$PEANUT_CONFIG/setup/$name.sh"); }
   return 0
@@ -165,7 +194,7 @@ open_tab() { # open_tab <wt> <focus> <claude args...> -> new tab: nvim 60% left,
   label="$(dir_alias "$repo"):$task"
   # nvim drops back to a login shell when it exits, so the pane stays usable.
   created=$(rex window new "$label" -c "$wt" --focus="$focus" --env PEANUT_TASK="$repo/$task" --json \
-    -- sh -c 'nvim; exec "${SHELL:-/bin/zsh}" -l')
+    -- sh -c 'eval "$(mise env -s bash 2>/dev/null)"; nvim; exec "${SHELL:-/bin/zsh}" -l')
   editor=$(jq -r '.block_ids[0]' <<<"$created"); win=$(jq -r '.window_id' <<<"$created")
   agent=$(split_agent "$editor" "$wt" "$focus" "$@")
   st_set "$st" mode tab; st_set "$st" window "$win"; st_set "$st" editor "$editor"; st_set "$st" agent "$agent"
@@ -217,7 +246,7 @@ cmd_new() {
       # Take over the pane `peanut` was typed in: claude 40% on the right, this pane becomes nvim.
       local agentb; agentb=$(split_agent "$REX_BLOCK" "$wt" "$focus" "${args[@]}")
       st_set "$st" mode pane; st_set "$st" editor "$REX_BLOCK"; st_set "$st" agent "$agentb"
-      cd "$wt" && exec nvim
+      cd "$wt" && load_env "$wt" && exec nvim
     else
       open_tab "$wt" "$focus" "${args[@]}"
     fi
@@ -508,6 +537,9 @@ cmd_release_watch() {
 PEANUT_REVIEW_AGENT=${PEANUT_REVIEW_AGENT:-pi}
 # Floating pane position, [x, y, w, h] as fractions of the tab.
 PEANUT_REVIEW_BOUNDS=${PEANUT_REVIEW_BOUNDS:-[0.08,0.06,0.84,0.88]}
+# review-map skill dir (its scripts/serve.ts serves the page) and its cache of reviews.
+PEANUT_REVIEW_MAP=${PEANUT_REVIEW_MAP:-$PEANUT_WORKSPACE/pancake-work-skills/plugins/review-map/skills/review-map}
+PEANUT_REVIEW_CACHE=${PEANUT_REVIEW_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/review-map}
 
 in_rex() { command -v rex >/dev/null && [ -n "${REX_BLOCK:-}" ] && block_alive "$REX_BLOCK"; }
 # This tab's `review` blocks.
@@ -518,6 +550,7 @@ review_blocks() {
 
 cmd_review() {
   [ "${1:-}" = toggle ] && { shift; cmd_review_toggle; return; }
+  [ "${1:-}" = open ] && { shift; cmd_review_open "$@"; return; }
   local num="" repo=""
   while [ $# -gt 0 ]; do case $1 in
     -r|--repo) repo=$2; shift 2;;
@@ -575,9 +608,10 @@ cmd_review() {
     if [ -z "$agent" ]; then
       out=$(rex api call -s "$sess" session.new_layer "$(jq -nc --arg w "$win" --arg cwd "$dir" --arg agent "$PEANUT_REVIEW_AGENT" \
         --arg skill "$skill" --argjson bounds "$PEANUT_REVIEW_BOUNDS" \
+        --arg load 'eval "$(mise env -s bash 2>/dev/null)"; exec "$0" "$1"' \
         '{window_id: $w, bounds: $bounds, focus: false,
           layout: {block: {flavor: "com.superlogical.terminal.shell", label: "review",
-                           options: {command: [$agent, $skill], cwd: $cwd, interactive: true}}}}')") \
+                           options: {command: ["sh", "-c", $load, $agent, $skill], cwd: $cwd, interactive: true}}}}')") \
         || die "could not open the review pane"
       agent=$(jq -r '.block_ids[0]' <<<"$out")
       rex api call -s "$sess" session.set_layer_state "$(jq -c '{layer_id, state: "minimized"}' <<<"$out")" >/dev/null || true
@@ -587,7 +621,7 @@ cmd_review() {
   else
     say "not in Rex: run \`$PEANUT_REVIEW_AGENT '$skill'\` in $dir yourself"
   fi
-  cd "$dir" && exec nvim +"PrReview${num:+ $num}"
+  cd "$dir" && load_env "$dir" && exec nvim +"PrReview${num:+ $num}"
 }
 
 cmd_review_toggle() {
@@ -606,9 +640,106 @@ cmd_review_toggle() {
   fi
 }
 
+# newest_review <dir>: the most recently rendered review workdir under <dir>
+newest_review() {
+  local f; f=$(ls -t "$1"/*/review.html "$1"/*/*/review.html 2>/dev/null | head -1 || true)
+  [ -n "$f" ] && dirname "$f"
+}
+
+# review_url <workdir>: the URL of a serve.ts serving <workdir>, starting one if none is
+review_url() {
+  local wd=$1 url i
+  url=$(jq -r '.url // empty' "$wd/server.json" 2>/dev/null || true)
+  if [ -n "$url" ] && [ "$(curl -fsS -m 2 "${url}ping" 2>/dev/null)" = "$wd" ]; then echo "$url"; return; fi
+  [ -f "$PEANUT_REVIEW_MAP/scripts/serve.ts" ] && command -v node >/dev/null || return 1
+  # Detached; serve.ts reuses the port in server.json (so open tabs work again) and rewrites it.
+  # In the reviewed checkout's own env (its .env), so chips go to that checkout's nvim.
+  local root; root=$(jq -r '.repo.root // empty' "$wd/meta.json" 2>/dev/null || true); [ -d "$root" ] || root=$wd
+  # All fds redirected, or the caller's $(review_url) would wait for the server to exit.
+  (cd "$root" && load_env "$root" && exec nohup node "$PEANUT_REVIEW_MAP/scripts/serve.ts" "$wd") </dev/null >/dev/null 2>&1 &
+  disown $! 2>/dev/null || true
+  for i in $(seq 25); do
+    sleep 0.2
+    url=$(jq -r '.url // empty' "$wd/server.json" 2>/dev/null || true)
+    [ -n "$url" ] && [ "$(curl -fsS -m 1 "${url}ping" 2>/dev/null)" = "$wd" ] && { echo "$url"; return; }
+  done
+  return 1
+}
+
+cmd_review_open() {
+  local num="" repo="" from=$PWD
+  while [ $# -gt 0 ]; do case $1 in
+    -r|--repo) repo=$2; shift 2;;
+    -*) die "usage: peanut review open [N] [-r alias]";;
+    *) [ -z "$num" ] && num=${1#\#} || die "unexpected $1"; shift;;
+  esac; done
+  [ -z "$num" ] || [[ $num =~ ^[0-9]+$ ]] || die "not a PR number: $num"
+  [ -z "$repo" ] || from=$(repo_dir "$repo")
+  [ -d "$PEANUT_REVIEW_CACHE" ] || die "no reviews yet ($PEANUT_REVIEW_CACHE is missing)"
+
+  local top="" origin repodir="" wd=""
+  top=$(git -C "$from" rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$top" ]; then
+    # review-map names a repo's dir after origin's owner/name: owner__name
+    origin=$(git -C "$top" remote get-url origin 2>/dev/null || true); origin=${origin%.git}; origin=${origin%/}
+    [ -n "$origin" ] && repodir="$PEANUT_REVIEW_CACHE/$(basename "$(dirname "${origin//://}")")__$(basename "$origin")"
+  fi
+  if [ -n "$num" ]; then
+    [ -n "$repodir" ] || die "not in a git repo: pass -r ALIAS with N"
+    wd="$repodir/pr-$num"; [ -f "$wd/review.html" ] || die "no review of #$num yet: peanut review $num"
+  elif [ -n "$repodir" ]; then
+    local name branch; name=$(basename "$top")
+    if [[ $name =~ ^review-([0-9]+)$ ]]; then wd="$repodir/pr-${BASH_REMATCH[1]}"
+    else
+      branch=$(git -C "$top" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+      wd="$repodir/local-$(printf '%s' "$branch" | sed -E 's/[^A-Za-z0-9_.-]+/_/g')"
+    fi
+    if [ ! -f "$wd/review.html" ]; then
+      wd=$(newest_review "$repodir" || true)
+      [ -n "$wd" ] || die "no review of $(basename "$repodir" | sed 's/__/\//') yet"
+      say "no review of this checkout: opening the latest one, $(basename "$wd")"
+    fi
+  else
+    wd=$(newest_review "$PEANUT_REVIEW_CACHE" || true)
+    [ -n "$wd" ] || die "no reviews yet"
+    say "not in a git repo: opening the latest review, $(basename "$(dirname "$wd")")/$(basename "$wd")"
+  fi
+
+  local url
+  if url=$(review_url "$wd"); then
+    open "$url"; echo "$url"
+  else
+    say "could not start review-map's server ($PEANUT_REVIEW_MAP): editor chips won't work"
+    open "$wd/review.html"; echo "$wd/review.html"
+  fi
+}
+
+# cmd_switch [task] -> prints the task's worktree path (the shell function cd's into it)
+cmd_switch() {
+  local q=${1:-} wt
+  if [ -n "$q" ]; then
+    if [[ $q == */* ]]; then wt="$PEANUT_ROOT/$(alias_dir "${q%%/*}")/${q#*/}"
+    else wt=$(ls -d "$PEANUT_ROOT"/*/"$q" 2>/dev/null || true); fi
+    if [ -n "$wt" ] && [ "$(printf '%s\n' "$wt" | wc -l)" -eq 1 ] && [ -d "$wt" ]; then echo "$wt"; return; fi
+  fi
+  need fzf
+  local list d
+  list=$(for d in "$PEANUT_ROOT"/*/*; do
+    [ -d "$d" ] && printf '%s/%s\t%s\n' "$(dir_alias "$(basename "$(dirname "$d")")")" "$(basename "$d")" "$d"
+  done)
+  [ -n "$list" ] || die "no tasks (peanut wt new <task>)"
+  wt=$(printf '%s\n' "$list" | fzf --delimiter=$'\t' --with-nth=1 --query="$q" --select-1 --exit-0 \
+    --prompt='worktree> ' --height=40% --reverse \
+    --preview 'git -C {2} -c color.status=always status -sb; echo; git -C {2} log --oneline --color=always -15' \
+    | cut -f2) || true
+  [ -n "$wt" ] || exit 130
+  echo "$wt"
+}
+
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//p;}' "$0"; }
 
 cmd_wt() {
+  case ${1:-} in switch|sw) shift; cmd_switch "$@"; return;; esac
   need rex; need jq; need git
   case ${1:-help} in
     new) shift; cmd_new "$@";;
