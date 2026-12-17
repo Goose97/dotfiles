@@ -51,6 +51,3 @@ unset config_files
 export PATH=/Users/goose/Library/Android/sdk/platform-tools:$PATH
 
 export EDITOR=nvim-lite
-
-# opencode
-export PATH=/Users/goose/.opencode/bin:$PATH
