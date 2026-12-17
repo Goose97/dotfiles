@@ -9,8 +9,9 @@
 #       BASE: default develop
 #   peanut wt ls [-w]
 #       status of every task (agent state from Rex); -w refreshes every 3s
-#   peanut wt rm <task> [-f] [-D]
-#       close claude's pane (or the task's tab), remove worktree; -f discards changes, -D also deletes the branch
+#   peanut wt rm <task> [-f] [-k]
+#       close claude's pane (or the task's tab), remove the worktree, then delete its branch
+#       (prints the commit to restore it from); -f discards changes, -k keeps the branch
 #   peanut wt switch [task]
 #       cd into a task's worktree (fzf picker when no task, or when it matches none exactly).
 #       Prints the path; the zsh `peanut`/`pn` function (zsh/peanut.zsh) does the cd.
@@ -43,7 +44,7 @@
 #       ALIAS: client, api (see PEANUT_ALIASES); default: the repo of the current dir
 #       N: check the PR out in the worktree review-N (branch agent/review-N; reused, and
 #       updated to the PR's latest commit, when it exists; remove it with
-#       `peanut wt rm review-N -D`). No N: review the uncommitted changes in place.
+#       `peanut wt rm review-N`). No N: review the uncommitted changes in place.
 #       Starts pi's review-map in a minimized floating pane named `review` (a running one
 #       for the same PR is kept; others in this tab are replaced), then turns this pane
 #       into nvim in the review's directory, running :PrReview [N] (Diffview + Gitsigns).
@@ -263,6 +264,11 @@ cmd_ls() {
   for wt in "$PEANUT_ROOT"/*/*; do
     [ -d "$wt" ] || continue; any=1
     local st base agent ahead dirty s state msg color
+    if ! git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then # leftover dir (e.g. an LSP cache recreated after rm)
+      printf '%-34s \033[2m%-9s\033[0m %-7s %-6s %s\n' "$(dir_alias "$(basename "$(dirname "$wt")")")/$(basename "$wt")" \
+        stale - - "not a worktree: rm -rf $wt"
+      continue
+    fi
     st=$(task_state "$wt"); base=$(st_get "$st" base); agent=$(st_get "$st" agent)
     ahead=$(git -C "$wt" rev-list --count "$base..HEAD" 2>/dev/null || echo '?')
     dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
@@ -277,8 +283,8 @@ cmd_ls() {
 }
 
 cmd_rm() {
-  local q="" force=0 delbranch=0
-  while [ $# -gt 0 ]; do case $1 in -f) force=1;; -D) delbranch=1;; *) q=$1;; esac; shift; done
+  local q="" force=0 keepbranch=0
+  while [ $# -gt 0 ]; do case $1 in -f) force=1;; -k) keepbranch=1;; -D) ;; *) q=$1;; esac; shift; done
   local wt st main branch base win agent mode; wt=$(find_task "${q:?task}"); st=$(task_state "$wt")
   main=$(st_get "$st" main); branch=$(st_get "$st" branch); base=$(st_get "$st" base)
   win=$(st_get "$st" window); agent=$(st_get "$st" agent); mode=$(st_get "$st" mode)
@@ -293,10 +299,14 @@ cmd_rm() {
   if [ $force = 1 ]; then git -C "$main" worktree remove --force "$wt"; else git -C "$main" worktree remove "$wt"; fi
   rm -f "$st"
   rmdir "$(dirname "$wt")" 2>/dev/null || true
-  if [ $delbranch = 1 ]; then git -C "$main" branch -D "$branch"
+  [ -n "$branch" ] && git -C "$main" show-ref --verify --quiet "refs/heads/$branch" || { echo "removed $wt"; return; }
+  local n sha; n=$(git -C "$main" rev-list --count "$base..$branch" 2>/dev/null || echo 0)
+  if [ $keepbranch = 1 ]; then echo "removed $wt; kept branch $branch ($n commits beyond $base)"; return; fi
+  sha=$(git -C "$main" rev-parse --short "$branch")
+  if git -C "$main" branch -q -D "$branch"; then
+    echo "removed $wt and branch $branch ($n commits beyond $base; restore: git branch $branch $sha)"
   else
-    local n; n=$(git -C "$main" rev-list --count "$base..$branch" 2>/dev/null || echo 0)
-    echo "removed $wt; kept branch $branch ($n commits beyond $base)"
+    echo "removed $wt; could not delete branch $branch"
   fi
 }
 
