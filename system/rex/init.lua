@@ -103,14 +103,63 @@ local function find_floating(view, label, active_only)
   end
 end
 
+-- Opens a floating "elixir" pane in the focused pane's directory and runs the
+-- API backend there. If one already exists, shows it instead of starting a second server.
+rex.action{
+  name  = "elixir_server",
+  title = "Elixir: Run Server",
+  run   = function(ctx)
+    local layer = find_floating(rex.session.view{}, "elixir")
+    if layer then
+      rex.session.set_layer_state{ layer_id = layer.layer_id, state = "normal", focus = true }
+      return
+    end
+
+    local proc = rex.block.call(terminal, "process", { block_id = ctx.block_id }) or {}
+    local cwd = (proc.foreground and proc.foreground.cwd) or ""
+
+    rex.session.new_layer{
+      bounds = { 0.1, 0.1, 0.8, 0.8 },
+      focus  = true,
+      layout = { block = {
+        flavor  = "com.superlogical.terminal.shell",
+        label   = "elixir",
+        options = {
+          cwd     = cwd,
+          shell   = "none",
+          -- Interactive login zsh so mise is activated; stays a shell after the server stops
+          command = { "/bin/zsh", "-lic", "mise server; exec zsh -l" },
+        },
+      } },
+    }
+  end,
+}
+
 -- Show or hide a floating pane: this tab's "review" pane (pi's review-map, from
--- `peanut review`) if it has one, else the "flutter" build pane.
+-- `peanut review`) if it has one, else this tab's "flutter" and "elixir" panes.
 rex.action{
   name  = "toggle_float",
-  title = "Toggle Review / Flutter Pane",
+  title = "Toggle Review / Flutter / Elixir Pane",
   run   = function()
     local view = rex.session.view{}
-    local layer = find_floating(view, "review", true) or find_floating(view, "flutter")
+    local layer = find_floating(view, "review", true)
+    if not layer then
+      local flutter = find_floating(view, "flutter", true)
+      local elixir = find_floating(view, "elixir", true)
+      -- A tab with neither still reaches the flutter pane from another tab
+      if not flutter and not elixir then flutter = find_floating(view, "flutter") end
+      -- With both open, cmd+b cycles: flutter, then elixir, then hidden
+      if flutter and elixir and flutter.state ~= "minimized" then
+        rex.session.set_layer_state{ layer_id = flutter.layer_id, state = "minimized" }
+        rex.session.set_layer_state{ layer_id = elixir.layer_id, state = "normal", focus = true }
+        return
+      end
+      if elixir and (not flutter or elixir.state ~= "minimized") then
+        layer = elixir
+      else
+        layer = flutter
+      end
+    end
     if not layer then return end
     if layer.state == "minimized" then
       rex.session.set_layer_state{ layer_id = layer.layer_id, state = "normal", focus = true }
@@ -155,7 +204,7 @@ rex.action{
 rex.bind("cmd+p", "client.palette.toggle")
 rex.unbind("shift+cmd+p")
 
--- Show or hide this tab's review pane, or else the floating flutter pane
+-- Show or hide this tab's review pane, or else the floating flutter / elixir panes
 rex.bind("cmd+b", "toggle_float")
 
 -- Show or hide the sidebar
