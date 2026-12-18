@@ -23,6 +23,8 @@ Worker      brief REF | spec REF | feedback REF   print instructions and spec, t
 Review      gate REF                         run the checks
             submit REF --complexity L --file F|- [--behavior-unchanged WHY]
             review REF                       reopen the review panes in the implementer's tab; submit opens them
+            review-map [REF] [--force]       the human wants pi's guided walkthrough; REF defaults to this worktree's
+                                             task. --force: even if it isn't waiting for review
             accept REF --quote TEXT          the human accepted it; closes its tab
             changes REF --file F|-           send it back
             takeover REF                     the human works in the tab
@@ -43,7 +45,7 @@ const { positionals: [cmd, ...args], values: o } = parseArgs({
   allowPositionals: true,
   options: {
     quote: { type: 'string' }, file: { type: 'string' }, reason: { type: 'string' }, since: { type: 'string' }, minutes: { type: 'string' },
-    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, open: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, open: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean', short: 'f' }, help: { type: 'boolean', short: 'h' },
   },
 });
 
@@ -129,6 +131,7 @@ async function main(): Promise<void> {
       if (!LEVELS.includes(level)) throw new Error(`complexity is ${LEVELS.join(', ')}`);
       return console.log(ops.submit(db, c, t(), level, body(), o['behavior-unchanged']));
     }
+    case 'review-map': return console.log(ops.openMap(db, c, args[0] ? t() : ops.taskHere(db), o.force));
     case 'review': return console.log(ops.openReview(db, c, t()));
     case 'accept': ops.accept(db, t(), need(o.quote, '--quote')); return done(args[0]);
     case 'changes': ops.changes(db, c, t(), body()); return done(args[0]);

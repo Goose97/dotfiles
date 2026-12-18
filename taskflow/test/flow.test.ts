@@ -22,8 +22,8 @@ function setup() {
 exit 0\n`);
   script('mise', `echo '{"FROM_MISE":"yes"}'\n`);
   script('pi', `ls -a > ${root}/pi-saw.txt; cat ${root}/review.json\n`);
-  const sh = (cwd: string, cmd: string) => {
-    const r = spawnSync('bash', ['-c', cmd], { cwd, encoding: 'utf8' });
+  const sh = (cwd: string, cmd: string, env = process.env) => {
+    const r = spawnSync('bash', ['-c', cmd], { cwd, env, encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
     return r.stdout.trim();
   };
@@ -55,7 +55,7 @@ exit 0\n`);
     ok(['gate', `f/${id}`]); ok(['submit', `f/${id}`, '--complexity', 'low', '--file', '-'], 'sum');
     ok(['accept', `f/${id}`, '--quote', 'ok']); review([]); ok(['ai-review', `f/${id}`]); ok(['integrate', `f/${id}`, '--file', '-'], `feat: ${id}`);
   };
-  return { root, config: config as unknown as Config, sh, ok, fails, status, plan, wt, review, work, land };
+  return { root, env, config: config as unknown as Config, sh, ok, fails, status, plan, wt, review, work, land };
 }
 const FINDING = { severity: 'high', file: 'file', line: 1, summary: 's', scenario: 'x' };
 
@@ -109,7 +109,11 @@ test('review gates hold', () => {
   f.work('api', 'A1', 'true');
   f.fails(['gate', 'f/A1'], /^$/);
   assert.equal(f.status('A1').status, 'gate_failed');
+  f.fails(['review-map', 'f/A1'], /gate_failed, not in the inbox; --force/);
+  assert.match(f.ok(['review-map', 'f/A1', '--force']), /is starting/);
+  assert.equal(f.status('A1').status, 'gate_failed');
   f.ok(['changes', 'f/A1', '--file', '-'], 'fix it');
+  assert.match(readFileSync(join(f.root, 'rex.log'), 'utf8'), /block close block:cc-33/);
   assert.equal(f.ok(['feedback', 'f/A1']).trim(), 'fix it');
   assert.match(f.ok(['brief', 'f/A1']), /You implement one task[\s\S]*# A1: T/);
   assert.doesNotMatch(readFileSync(join(f.root, 'rex.log'), 'utf8'), /add-dir/);
@@ -134,11 +138,16 @@ test('review gates hold', () => {
   assert.deepEqual([opened('new_split')[0].anchor_id, opened('new_split')[0].side], ['block:aa-11', 'before']);
   assert.equal(opened('new_split')[0].ratio, 2 / 3);
   assert.match(changed(), /-base\n\+good/);
+  // review-map waits until the human asks for it, and finds the task from its worktree.
+  assert.equal(opened('new_layer').length, 1); // the forced one above
+  f.fails(['review-map'], /not in a task worktree/);
+  assert.match(f.sh(f.wt('api', 'A1'), `${CLI} taskflow review-map`, f.env), /is starting/);
+  assert.match(f.ok(['review-map', 'f/A1']), /already open/);
   assert.equal(opened('new_layer')[0].layout.block.label, 'review');
   assert.equal(opened('new_layer')[0].window_id, 'w');
   assert.match(rex(), /set_layer_state .*"layer_id":"l","state":"minimized"/);
   f.ok(['review', 'f/A1']);
-  assert.equal(opened('new_split').length + opened('new_layer').length, 2);
+  assert.equal(opened('new_split').length + opened('new_layer').length, 3);
   f.ok(['accept', 'f/A1', '--quote', 'ok']);
   assert.match(rex(), /block close block:cc-33\n[\s\S]*block close block:bb-22\n[\s\S]*block close block:aa-11\n/);
   assert.equal(f.status('A1').block_id, null);

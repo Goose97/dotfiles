@@ -79,9 +79,10 @@ back now, without costing the user time. Rate complexity again from the real dif
     **Not verified:** what no test or check covers
 
 Show the user the packet it prints, and the tab it names. `submit` sets the implementer's tab up for the review:
-nvim on the change at the left, the implementer at the right and, if the review includes `review-map`, pi walking
-the user through it in a floating pane that cmd+b shows and hides. Don't do that review yourself. If a pane was
-closed, `peanut taskflow review REF` brings it back. The user may ask the implementer questions there.
+nvim on the change at the left, the implementer at the right. For a guided walkthrough in pi, the user runs
+`peanut taskflow review-map` there. Where the packet lists `review-map`, mention that command; run it only if the
+user asks, and don't do that review yourself. If nvim or
+the tab was closed, `peanut taskflow review REF` brings it back. The user may ask the implementer questions there.
 For `screenshots`, include the paths. Then wait for one of:
 
 | The user | You |

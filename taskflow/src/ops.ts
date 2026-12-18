@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   appendFileSync, chmodSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
-  readFileSync, rmSync, symlinkSync, writeFileSync,
+  readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -314,42 +314,65 @@ Diff: \`git -C ${t.worktree} diff ${t.base_sha!.slice(0, 10)}..HEAD\`
 /** What the human has yet to see: everything since they last accepted the task, or else the whole task. */
 function unreviewedFrom(t: Task): string {
   const seen = t.accepted_sha;
-  return seen && seen !== t.head_sha && tryGit(t.worktree!, 'merge-base', '--is-ancestor', seen, t.head_sha!) !== undefined ? seen : t.base_sha!;
+  return seen && t.head_sha && seen !== t.head_sha && tryGit(t.worktree!, 'merge-base', '--is-ancestor', seen, t.head_sha) !== undefined ? seen : t.base_sha!;
 }
 
-/**
- * Sets up the implementer's tab for the human review: nvim on the left two thirds, the implementer on the right and, if the task
- * calls for it, pi's review-map in a minimized floating pane. That pane's label is what cmd+b looks for
- * (system/rex/init.lua), as with `peanut review`. Opens only what isn't open yet.
- */
+/** A pane to open in the implementer's tab. It gets the worktree's own environment, so that links in review-map open in the nvim there. */
+const pane = (t: Task, label: string, ...command: string[]) => ({ block: { label, flavor: 'com.superlogical.terminal.shell', options: {
+  cwd: t.worktree, interactive: true, command: ['sh', '-c', 'eval "$(mise env -s bash 2>/dev/null)"; exec "$0" "$@"', ...command],
+} } });
+function implementerTab(t: Task) {
+  const { session_id: session, block } = JSON.parse(run('rex', ['block', 'inspect', t.block_id!, '--json']));
+  return { window: block.window_id as string, call: (method: string, args: object) => run('rex', ['api', 'call', '-s', session, method, JSON.stringify(args)]) };
+}
+const isOpen = (db: DatabaseSync, t: Task, type: string) => reviewBlocks(db, t, type).some(tabAlive);
+
+/** Sets up the implementer's tab for the human review, opening what isn't open yet: nvim on the left two thirds, the implementer on the right. */
 export function openReview(db: DatabaseSync, c: Config, t: Task): string {
   if (t.status !== 'inbox') throw new Error(`${ref(t)} is ${t.status}, not in the inbox`);
   if (!tabAlive(t.block_id)) {
     launch(db, c, t, null);
     t = task(db, ref(t));
   }
-  const { session_id: session, block: { window_id: window } } = JSON.parse(run('rex', ['block', 'inspect', t.block_id!, '--json']));
-  const call = (method: string, args: object) => run('rex', ['api', 'call', '-s', session, method, JSON.stringify(args)]);
-  // The worktree's own environment, so that links in review-map open in the nvim beside it.
-  const pane = (label: string, ...command: string[]) => ({ block: { label, flavor: 'com.superlogical.terminal.shell', options: {
-    cwd: t.worktree, interactive: true, command: ['sh', '-c', 'eval "$(mise env -s bash 2>/dev/null)"; exec "$0" "$@"', ...command],
-  } } });
-  const open = (type: string) => reviewBlocks(db, t, type).some(tabAlive);
-  if (!open('review_editor_opened')) {
-    const out = JSON.parse(call('session.new_split', { anchor_id: t.block_id, direction: 'horizontal', side: 'before', ratio: 2 / 3, focus: false,
-      layout: pane('nvim', 'nvim', `+PrReview ${unreviewedFrom(t)}..${t.head_sha}`) }));
+  if (!isOpen(db, t, 'review_editor_opened')) {
+    const out = JSON.parse(implementerTab(t).call('session.new_split', { anchor_id: t.block_id, direction: 'horizontal', side: 'before', ratio: 2 / 3, focus: false,
+      layout: pane(t, 'nvim', 'nvim', `+PrReview ${unreviewedFrom(t)}..${t.head_sha}`) }));
     event(db, t.flow, t.id, 'review_editor_opened', out.block_ids[0]);
   }
-  const mapped = reviewFor(t.category, t.actual_complexity ?? t.complexity, !!t.sensitive).modes.includes('review-map');
-  if (mapped && !open('review_opened')) {
-    const prompt = `/skill:review-map --local --base ${unreviewedFrom(t)}. The intent is stated in the spec that \`${CLI} spec ${ref(t)}\` prints. Don't change any files in this repository.`;
-    // --no-approve ignores the repo's own pi files, so pi doesn't ask to trust a new directory for every task.
-    const out = JSON.parse(call('session.new_layer', { window_id: window, bounds: [0.08, 0.06, 0.84, 0.88], focus: false,
-      layout: pane('review', 'pi', '--no-approve', '--model', c.reviewer.model, '--name', `review-${t.flow}-${t.id}`, '--', prompt) }));
-    event(db, t.flow, t.id, 'review_opened', out.block_ids[0]);
-    call('session.set_layer_state', { layer_id: out.layer_id, state: 'minimized' });
+  return `Review it in the tab "${tabName(t)}": nvim on the left, the implementer on the right. For a guided walkthrough: ${CLI} review-map ${ref(t)}`;
+}
+
+/**
+ * Starts pi's review-map in a minimized floating pane in the implementer's tab. Only the human asks for it. The label
+ * is what cmd+b looks for (system/rex/init.lua), as with `peanut review`. With `force`, the task can be at any stage
+ * that has a worktree; review-map reads the files as they are, uncommitted changes included.
+ */
+export function openMap(db: DatabaseSync, c: Config, t: Task, force = false): string {
+  if (t.status !== 'inbox' && !force) throw new Error(`${ref(t)} is ${t.status}, not in the inbox; --force opens it anyway`);
+  if (!t.worktree || !existsSync(t.worktree) || !t.session_id) throw new Error(`${ref(t)} is ${t.status} and has no worktree to review`);
+  if (isOpen(db, t, 'review_opened')) return `${ref(t)}: review-map is already open; cmd+b in the tab "${tabName(t)}" shows it`;
+  if (!tabAlive(t.block_id)) {
+    if (t.status === 'inbox') openReview(db, c, t);
+    else launch(db, c, t, null);
+    t = task(db, ref(t));
   }
-  return `Review it in the tab "${tabName(t)}": nvim on the left, the implementer on the right${mapped ? ', review-map behind cmd+b' : ''}`;
+  const { window, call } = implementerTab(t);
+  const prompt = `/skill:review-map --local --base ${unreviewedFrom(t)}. The intent is stated in the spec that \`${CLI} spec ${ref(t)}\` prints. Don't change any files in this repository.`;
+  // --no-approve ignores the repo's own pi files, so pi doesn't ask to trust a new directory for every task.
+  const out = JSON.parse(call('session.new_layer', { window_id: window, bounds: [0.08, 0.06, 0.84, 0.88], focus: false,
+    layout: pane(t, 'review', 'pi', '--no-approve', '--model', c.reviewer.model, '--name', `review-${t.flow}-${t.id}`, '--', prompt) }));
+  event(db, t.flow, t.id, 'review_opened', out.block_ids[0]);
+  call('session.set_layer_state', { layer_id: out.layer_id, state: 'minimized' });
+  return `${ref(t)}: review-map is starting; cmd+b in the tab "${tabName(t)}" shows and hides it`;
+}
+
+/** The task whose worktree this is, so that commands run in its tab don't need a REF. */
+export function taskHere(db: DatabaseSync): Task {
+  const top = tryGit(process.cwd(), 'rev-parse', '--show-toplevel');
+  const all = db.prepare('SELECT flow, id, worktree FROM tasks WHERE worktree IS NOT NULL').all() as { flow: string; id: string; worktree: string }[];
+  const here = all.find((t) => top && existsSync(t.worktree) && realpathSync(t.worktree) === realpathSync(top));
+  if (!here) throw new Error('not in a task worktree; give FLOW/TASK');
+  return task(db, `${here.flow}/${here.id}`);
 }
 
 const reviewBlocks = (db: DatabaseSync, t: Task, type: string) =>
