@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>taskflow</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f7f6,#151817);--card:light-dark(#fff,#1e2221);--ink:light-dark(#1c2321,#e4e9e7);--dim:light-dark(#5d6966,#98a5a1);--line:light-dark(#d6dcda,#353c3a);
+--you:light-dark(#b45309,#f0a94a);--run:light-dark(#1d62b5,#79b0f2);--ok:light-dark(#23764a,#6cc795);--bad:light-dark(#b3292f,#f08a8d)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,sans-serif}
+header{display:flex;gap:16px;align-items:center;padding:12px 20px;border-bottom:1px solid var(--line)}h1{font-size:15px;margin:0}h2{font-size:13px;margin:0 0 8px;color:var(--dim);font-weight:600}
+select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px}button{cursor:pointer}
+:focus-visible{outline:2px solid var(--run);outline-offset:2px}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(340px,480px);min-height:calc(100vh - 54px)}section{padding:16px 20px}
+#side{border-left:1px solid var(--line);background:var(--card)}#graph{overflow:auto}#live{margin-left:auto;color:var(--dim)}
+.inbox{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:20px}.inbox button{border-color:var(--you);text-align:left}
+svg text{fill:var(--ink);font:13px system-ui}svg .dim{fill:var(--dim);font-size:11.5px}.node{cursor:pointer}.node rect{fill:var(--card);stroke:var(--line);stroke-width:1.5}
+.node.sel rect{stroke-width:3}.edge{fill:none;stroke:var(--dim);stroke-width:1.4;opacity:.6}
+.you{--c:var(--you)}.run{--c:var(--run)}.ok{--c:var(--ok)}.bad{--c:var(--bad)}.idle{--c:var(--dim)}
+.node:is(.you,.run,.ok,.bad) rect{stroke:var(--c)}.node .st,.tag{fill:var(--c);color:var(--c);font-weight:600}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}.tabs [aria-pressed=true]{border-color:var(--run);color:var(--run)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.55 ui-monospace,Menlo,monospace;background:var(--bg);padding:12px;border-radius:6px;margin:0}
+dl{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;margin:8px 0}dt{color:var(--dim)}dd{margin:0;overflow-wrap:anywhere}
+.finding{border-top:1px solid var(--line);padding:8px 0}.log{font-size:12.5px;color:var(--dim);max-height:240px;overflow:auto}
+@media(max-width:900px){main{grid-template-columns:1fr}#side{border-left:0;border-top:1px solid var(--line)}}
+</style></head><body>
+<header><h1>taskflow</h1><label>Flow <select id="flows"></select></label><span id="live" role="status"></span></header>
+<main><section><h2>Waiting for you</h2><div class="inbox" id="inbox"></div><h2>Task graph</h2><div id="graph"></div><h2 style="margin-top:20px">Activity</h2><div class="log" id="log"></div></section>
+<section id="side"></section></main>
+<script>
+const $=s=>document.querySelector(s),NS='http://www.w3.org/2000/svg';let data,sel,doc,last='';
+// Everything shown here was written by agents, so it only ever becomes text, never markup.
+const el=(tag,props={},...kids)=>{const e=document.createElement(tag);for(const[k,v]of Object.entries(props))k.startsWith('on')||k==='className'||k==='textContent'?e[k]=v:e.setAttribute(k,v);e.append(...kids.filter(k=>k!=null));return e};
+const sv=(tag,at,text)=>{const e=document.createElementNS(NS,tag);for(const k in at)e.setAttribute(k,at[k]);if(text!=null)e.textContent=text;return e};
+const LABEL={draft:'draft: approve the plan',planned:'waiting on dependencies',running:'implementing',blocked:'blocked',reported:'reported',gate_failed:'checks failed',gate_passed:'checks passed',inbox:'your review',ai_review:'AI review',triage:'triaging findings',approved:'approved',integrated:'integrated',cancelled:'cancelled'};
+const label=t=>t.ready?'ready to start':LABEL[t.status];
+const escalated=t=>data.findings.some(f=>f.task===t.id&&f.round===t.round&&f.status==='escalated')&&t.status==='triage';
+const waiting=t=>['draft','inbox','blocked'].includes(t.status)||escalated(t);
+const tone=t=>t.stale||t.status==='gate_failed'?'bad':waiting(t)?'you':t.status==='integrated'?'ok':['planned','cancelled'].includes(t.status)&&!t.ready?'idle':'run';
+const cut=(s,n)=>s.length>n?s.slice(0,n-1)+'…':s;
+function graph(){
+  const by=Object.fromEntries(data.tasks.map(t=>[t.id,t])),depth={};const d=id=>depth[id]??=by[id].deps.length?1+Math.max(...by[id].deps.map(d)):0;
+  const cols=[];data.tasks.forEach(t=>(cols[d(t.id)]??=[]).push(t));
+  const W=230,H=76,GX=56,GY=20,pos={};
+  cols.forEach((c,x)=>{const mean=t=>t.deps.length?t.deps.reduce((s,i)=>s+pos[i].y,0)/t.deps.length:0;if(x)c.sort((a,b)=>mean(a)-mean(b));c.forEach((t,y)=>pos[t.id]={x:x*(W+GX)+4,y:y*(H+GY)+4})});
+  const w=cols.length*(W+GX)-GX+8,h=Math.max(...cols.map(c=>c.length))*(H+GY)+4,s=sv('svg',{width:w,height:h,role:'group','aria-label':'Task dependency graph'});
+  data.tasks.forEach(t=>t.deps.forEach(i=>{const a=pos[i],b=pos[t.id],x1=a.x+W,y1=a.y+H/2,y2=b.y+H/2,m=(x1+b.x)/2;s.append(sv('path',{class:'edge',d:`M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${b.x} ${y2}`}))}));
+  data.tasks.forEach(t=>{const p=pos[t.id],g=sv('g',{class:`node ${tone(t)} ${sel===t.id?'sel':''}`,transform:`translate(${p.x} ${p.y})`,tabindex:0,role:'button','data-id':t.id,'aria-label':`${t.id} ${t.title}, ${label(t)}`});
+    g.append(sv('title',{},t.title),sv('rect',{width:W,height:H,rx:7}),sv('text',{x:12,y:22},cut(`${t.id}  ${t.title}`,31)),sv('text',{x:12,y:42,class:'dim'},`${t.repo} · ${t.category} · ${t.actual_complexity??t.complexity}${t.sensitive?' · sensitive':''}`),sv('text',{x:12,y:62,class:'st'},t.stale?'contract changed':escalated(t)?'finding needs you':label(t)));
+    g.onclick=()=>pick(t.id);g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();pick(t.id)}};s.append(g)});
+  const focus=document.activeElement?.dataset?.id;$('#graph').replaceChildren(s);if(focus)$(`[data-id="${CSS.escape(focus)}"]`)?.focus();
+}
+function pick(id){sel=id;const t=data.tasks.find(t=>t.id===id);doc=['packet.md','report.md','spec.md'].find(n=>t.docs.includes(n));render()}
+async function side(){
+  const t=data.tasks.find(t=>t.id===sel);if(!t)return $('#side').replaceChildren(el('p',{textContent:'Select a task to see its spec, review packet and findings.'}));
+  const row=(k,v)=>v?[el('dt',{textContent:k}),el('dd',{textContent:v})]:[];
+  const f=data.findings.filter(f=>f.task===t.id),id=sel,name=doc;
+  const text=name?await fetch('/api/doc?'+new URLSearchParams({flow:t.flow,task:t.id,name})).then(r=>r.text()):'';
+  if(id!==sel||name!==doc)return;
+  $('#side').replaceChildren(el('h1',{textContent:`${t.id}: ${t.title}`}),el('div',{className:`tag ${tone(t)}`,textContent:label(t)+(t.stale?' (contract changed)':'')}),
+    el('dl',{},...row('Your review',t.review.modes.join(' + ')),...row('Check',t.review.check.join('; ')),...row('Depends on',t.deps.join(', ')),...row('Rex tab',t.block_id?cut(`${t.id} ${t.title}`,40):''),...row('Worktree',t.worktree),...row('Commit',(t.merged_sha??t.head_sha??'').slice(0,10)),...row('Contract',t.contract_version?`v${t.contract_version}`:'')),
+    el('div',{className:'tabs'},...t.docs.map(n=>el('button',{textContent:n,'aria-pressed':String(n===doc),onclick:()=>{doc=n;side()}}))),text?el('pre',{textContent:text}):null,
+    ...(f.length?[el('h2',{textContent:'AI review findings',style:'margin-top:16px'}),...f.map(f=>el('div',{className:'finding'},el('strong',{textContent:`Round ${f.round} #${f.n} · ${f.severity} · ${f.status}`}),el('div',{textContent:`${f.file}${f.line?':'+f.line:''}: ${f.summary}`}),el('div',{textContent:f.scenario}),f.reason?el('div',{textContent:`Decision: ${f.reason}`}):null))]:[]));
+}
+function render(){
+  const w=data.tasks.filter(waiting),drafts=w.filter(t=>t.status==='draft'),rest=w.filter(t=>t.status!=='draft');
+  $('#inbox').replaceChildren(...(w.length?[...(drafts.length?[el('button',{textContent:`Approve the plan (${drafts.length} tasks)`,onclick:()=>pick(drafts[0].id)})]:[]),...rest.map(t=>el('button',{textContent:`${t.id} ${t.title}: ${escalated(t)?'finding needs you':t.status==='inbox'?t.review.modes.join(' + '):'blocked'}`,onclick:()=>pick(t.id)}))]:[el('span',{textContent:'Nothing right now.'})]));
+  document.title=(w.length?`(${w.length}) `:'')+'taskflow';graph();side();
+  $('#log').replaceChildren(...data.events.map(e=>el('div',{textContent:`${new Date(e.at).toLocaleTimeString()}  ${e.task??'flow'}  ${e.type.replaceAll('_',' ')}${e.detail?': '+cut(e.detail,160):''}`})));
+}
+async function tick(){try{
+  const flows=await fetch('/api/flows').then(r=>r.json()),s=$('#flows'),cur=s.value||new URLSearchParams(location.search).get('flow')||flows[0]?.id;
+  if(s.options.length!==flows.length)s.replaceChildren(...flows.map(f=>el('option',{value:f.id,textContent:f.title})));
+  if(!cur){$('#live').textContent='No flows yet';return}s.value=cur;
+  const raw=await fetch('/api/flow?'+new URLSearchParams({flow:cur})).then(r=>{if(!r.ok)throw 0;return r.text()});$('#live').textContent='Live';if(raw!==last){last=raw;data=JSON.parse(raw);render()}
+}catch{$('#live').textContent='Disconnected: run "peanut taskflow ui"'}}
+$('#flows').onchange=()=>{sel=doc=undefined;tick()};tick();setInterval(tick,2000);
+</script></body></html>

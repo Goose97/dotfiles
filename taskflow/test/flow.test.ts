@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+
+// Real git and the real CLI; only Rex and pi are stand-ins.
+const CLI = join(import.meta.dirname, '../../bin/peanut');
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), 'taskflow-test-'));
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  const script = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/bash\n${body}`); chmodSync(join(bin, name), 0o755); };
+  script('rex', `echo "$@" >> ${root}/rex.log\n[ "$1 $2" = "window new" ] && echo '{"block_ids":["block:aa-11"]}'\nexit 0\n`);
+  script('pi', `ls -a > ${root}/pi-saw.txt; cat ${root}/review.json\n`);
+  const sh = (cwd: string, cmd: string) => {
+    const r = spawnSync('bash', ['-c', cmd], { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  for (const repo of ['api', 'client']) {
+    mkdirSync(join(root, repo));
+    sh(join(root, repo), 'git init -q -b main && git config user.email t@example.com && git config user.name T && printf ".env\\nsdk/\\nopenapi.yaml\\n" > .gitignore && echo v0 > contract && echo base > file && echo SECRET > .env && git add . && git commit -qm init');
+  }
+  const config = {
+    worktreeRoot: join(root, 'wt'), reviewMapSkill: '/x/SKILL.md', implementerModel: 'opus', reviewer: { model: 'm', timeoutMinutes: 1 }, maxReviewRounds: 2, port: 0,
+    repos: {
+      api: { path: join(root, 'api'), base: 'main', link: ['.env'], gate: ['! grep -q BAD file'], testLock: 'db', contract: { command: 'cp contract openapi.yaml', files: { 'index.yaml': 'openapi.yaml' } } },
+      client: { path: join(root, 'client'), base: 'main', link: ['.env'], applyContract: 'mkdir -p sdk && curl -s -k https://localhost:6001/api/v2/openapi/index.yaml -o sdk/spec' },
+    },
+  };
+  writeFileSync(join(root, 'config.json'), JSON.stringify(config));
+  const env = { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.json'), TASKFLOW_STATE: join(root, 'state'), REX_SESSION: 's' };
+  const cli = (args: string[], input = '') => spawnSync(CLI, ['taskflow', ...args], { env, input, encoding: 'utf8' });
+  const ok = (args: string[], input?: string) => { const r = cli(args, input); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`); return r.stdout; };
+  const fails = (args: string[], why: RegExp, input?: string) => { const r = cli(args, input); assert.notEqual(r.status, 0, args.join(' ')); assert.match(r.stderr, why); };
+  const status = (id: string) => JSON.parse(ok(['show', `f/${id}`]));
+  const plan = (tasks: object[]) => {
+    writeFileSync(join(root, 'plan.json'), JSON.stringify({ flow: 'f', title: 'F', tasks: tasks.map((t) => ({ title: 'T', goal: 'g', scope: 's', done_when: ['d'], complexity: 'low', ...t })) }));
+    return ['plan', 'import', join(root, 'plan.json')];
+  };
+  const wt = (repo: string, id: string) => join(root, 'wt', repo, `f--${id}`);
+  const review = (findings: object[]) => writeFileSync(join(root, 'review.json'), JSON.stringify({ verdict: findings.length ? 'changes' : 'pass', findings }));
+  const work = (repo: string, id: string, cmd: string) => { sh(wt(repo, id), `${cmd} && git add . && git commit -qm wip`); ok(['report', `f/${id}`, '--file', '-'], 'done'); };
+  const land = (id: string) => {
+    ok(['gate', `f/${id}`]); ok(['submit', `f/${id}`, '--complexity', 'low', '--file', '-'], 'sum');
+    ok(['accept', `f/${id}`, '--quote', 'ok']); review([]); ok(['ai-review', `f/${id}`]); ok(['integrate', `f/${id}`, '--file', '-'], `feat: ${id}`);
+  };
+  return { root, sh, ok, fails, status, plan, wt, review, work, land };
+}
+const FINDING = { severity: 'high', file: 'file', line: 1, summary: 's', scenario: 'x' };
+
+test('a contract unblocks the client, and a changed contract makes it stale', () => {
+  const f = setup();
+  f.ok(f.plan([{ id: 'C1', repo: 'api', category: 'contract' }, { id: 'A1', repo: 'api', category: 'logic', deps: ['C1'] }, { id: 'B1', repo: 'client', category: 'logic', deps: ['C1'] }]));
+  f.fails(['start', 'f/C1'], /isn't ready/);
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.fails(['start', 'f/B1'], /isn't ready/);
+  f.ok(['start', 'f/C1']);
+  f.work('api', 'C1', 'echo v1 > contract');
+  f.land('C1');
+  f.ok(['start', 'f/A1', 'f/B1']);
+  assert.equal(readFileSync(join(f.wt('client', 'B1'), 'sdk/spec'), 'utf8'), 'v1\n');
+
+  f.ok(f.plan([{ id: 'C2', repo: 'api', category: 'contract', deps: ['C1'] }]));
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/C2']);
+  f.work('api', 'C2', 'echo v2 > contract');
+  f.land('C2');
+  f.work('client', 'B1', 'echo b > b');
+  f.ok(['gate', 'f/B1']); f.ok(['submit', 'f/B1', '--complexity', 'low', '--file', '-'], 's'); f.ok(['accept', 'f/B1', '--quote', 'ok']);
+  f.review([]); f.ok(['ai-review', 'f/B1']);
+  f.fails(['integrate', 'f/B1', '--file', '-'], /contract changed/, 'm');
+  f.ok(['contract', 'apply', 'f/B1']);
+  assert.equal(f.status('B1').status, 'running');
+  assert.equal(f.status('B1').stale, false);
+  assert.equal(readFileSync(join(f.wt('client', 'B1'), 'sdk/spec'), 'utf8'), 'v2\n');
+
+  // A1 started before C2 landed, so it is rebased onto it and stays a single commit.
+  f.ok(['contract', 'apply', 'f/A1']);
+  f.work('api', 'A1', 'echo one > a && git add . && git commit -qm one && echo two > a');
+  f.land('A1');
+  assert.equal(f.sh(join(f.root, 'api'), 'git log --format=%s feat/f'), 'feat: A1\nfeat: C2\nfeat: C1\ninit');
+  assert.equal(f.sh(join(f.root, 'api'), 'git show feat/f:a feat/f:contract'), 'two\nv2');
+  f.ok(['cleanup', 'f/A1']);
+  assert.equal(existsSync(f.wt('api', 'A1')), false);
+  assert.equal(f.sh(join(f.root, 'api'), 'cat .env && git branch --show-current'), 'SECRET\nmain');
+});
+
+test('review gates hold', () => {
+  const f = setup();
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]));
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1']);
+  f.fails(['report', 'f/A1', '--file', '-'], /no commits/, 'x');
+  f.sh(f.wt('api', 'A1'), 'echo BAD > file');
+  f.fails(['report', 'f/A1', '--file', '-'], /uncommitted/, 'x');
+  f.work('api', 'A1', 'true');
+  f.fails(['gate', 'f/A1'], /^$/);
+  assert.equal(f.status('A1').status, 'gate_failed');
+  f.ok(['changes', 'f/A1', '--file', '-'], 'fix it');
+  f.work('api', 'A1', 'echo good > file');
+  f.ok(['gate', 'f/A1']);
+  f.fails(['submit', 'f/A1', '--complexity', 'low', '--behavior-unchanged', 'x', '--file', '-'], /needs human review/, 's');
+  f.fails(['accept', 'f/A1', '--quote', 'ok'], /not in the inbox/);
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'medium', '--file', '-'], 's'), /medium \(planned: low\)[\s\S]*review-map/);
+  f.fails(['accept', 'f/A1'], /--quote/);
+
+  // A commit slipped in after submission can't be accepted unseen.
+  const head = f.sh(f.wt('api', 'A1'), 'git rev-parse HEAD');
+  f.sh(f.wt('api', 'A1'), 'git commit -q --allow-empty -m sneaky');
+  f.fails(['accept', 'f/A1', '--quote', 'ok'], /moved/);
+  f.sh(f.wt('api', 'A1'), `git reset -q --hard ${head}`);
+  f.ok(['accept', 'f/A1', '--quote', 'ok']);
+
+  writeFileSync(join(f.root, 'review.json'), 'looks good to me');
+  f.fails(['ai-review', 'f/A1'], /no JSON/);
+  assert.equal(f.status('A1').status, 'ai_review');
+  f.review([FINDING]);
+  f.ok(['ai-review', 'f/A1']);
+  const saw = readFileSync(join(f.root, 'pi-saw.txt'), 'utf8');
+  assert.ok(saw.includes('.taskflow-review') && !/^\.env$/m.test(saw));
+  f.fails(['approve', 'f/A1'], /#1 open/);
+  f.ok(['triage', 'f/A1', '1', 'confirmed', '--reason', 'real']);
+  f.fails(['approve', 'f/A1'], /#1 confirmed/);
+  f.fails(['integrate', 'f/A1', '--file', '-'], /not approved/, 'm');
+  f.ok(['changes', 'f/A1', '--file', '-'], 'fix #1');
+  f.work('api', 'A1', 'echo better > file');
+  f.ok(['gate', 'f/A1']);
+  f.ok(['submit', 'f/A1', '--complexity', 'low', '--behavior-unchanged', 'rename', '--file', '-'], 's');
+  f.ok(['ai-review', 'f/A1']);
+  f.ok(['triage', 'f/A1', '1', 'confirmed', '--reason', 'real']);
+  f.ok(['changes', 'f/A1', '--file', '-'], 'again');
+  f.work('api', 'A1', 'echo best > file');
+  f.ok(['gate', 'f/A1']);
+  f.fails(['submit', 'f/A1', '--complexity', 'low', '--behavior-unchanged', 'x', '--file', '-'], /needs human review/, 's');
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /Changed since you accepted/);
+});
+
+test('bad plans are refused', () => {
+  const f = setup();
+  const t = { id: 'A', repo: 'api', category: 'logic' };
+  f.fails(f.plan([{ ...t, deps: ['B'] }, { ...t, id: 'B', deps: ['A'] }]), /cycle/);
+  f.fails(f.plan([{ ...t, deps: ['Z'] }]), /unknown dependency/);
+  f.fails(f.plan([{ ...t, category: 'mechanical', complexity: 'high' }]), /must be split/);
+  f.fails(f.plan([{ ...t, id: '../x' }]), /short slug/);
+  f.fails(f.plan([{ ...t, repo: 'web' }]), /unknown repo/);
+});

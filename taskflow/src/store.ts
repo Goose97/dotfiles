@@ -1,0 +1,212 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { stateDir } from './config.ts';
+import { CATEGORIES, type Level, reviewFor } from './matrix.ts';
+
+export type Status =
+  | 'draft' | 'planned' | 'running' | 'blocked' | 'reported' | 'gate_failed' | 'gate_passed'
+  | 'inbox' | 'ai_review' | 'triage' | 'approved' | 'integrated' | 'cancelled';
+
+/** The only moves a task can make. Integration re-checks the commit on top of this. */
+const MOVES: Record<Status, Status[]> = {
+  draft: ['planned', 'cancelled'],
+  planned: ['draft', 'running', 'cancelled'],
+  running: ['reported', 'blocked', 'cancelled'],
+  blocked: ['running', 'reported', 'cancelled'],
+  reported: ['gate_passed', 'gate_failed', 'running', 'cancelled'],
+  gate_failed: ['running', 'reported', 'cancelled'],
+  gate_passed: ['inbox', 'ai_review', 'running', 'cancelled'],
+  inbox: ['ai_review', 'running', 'cancelled'],
+  ai_review: ['triage', 'running', 'cancelled'],
+  triage: ['approved', 'running', 'inbox', 'cancelled'],
+  approved: ['integrated', 'running', 'inbox', 'cancelled'],
+  integrated: [],
+  cancelled: [],
+};
+
+export type Task = {
+  flow: string; id: string; repo: string; title: string; category: string;
+  complexity: Level; actual_complexity: Level | null; sensitive: number; status: Status;
+  tests: string; branch: string | null; worktree: string | null; base_sha: string | null;
+  head_sha: string | null; accepted_sha: string | null; reviewed_sha: string | null; merged_sha: string | null;
+  contract_version: number | null; round: number; session_id: string | null; block_id: string | null;
+  deps: string[]; ready: boolean; stale: boolean;
+};
+export type PlanTask = {
+  id: string; repo: string; title: string; category: string; complexity: Level; sensitive?: boolean;
+  deps?: string[]; goal: string; scope: string; done_when: string[]; stop_if?: string[]; tests?: string[]; notes?: string;
+};
+export type Plan = { flow: string; title: string; questions?: string[]; tasks: PlanTask[] };
+export type Finding = { severity: string; file: string; line?: number; summary: string; scenario: string };
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$/;
+
+export function open(): DatabaseSync {
+  mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(stateDir(), 'taskflow.db'));
+  db.exec(`
+    PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS flows (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, contract_version INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+    CREATE TABLE IF NOT EXISTS tasks (
+      flow TEXT NOT NULL REFERENCES flows(id), id TEXT NOT NULL, repo TEXT NOT NULL, title TEXT NOT NULL,
+      category TEXT NOT NULL, complexity TEXT NOT NULL, actual_complexity TEXT, sensitive INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL, tests TEXT NOT NULL DEFAULT '[]', branch TEXT, worktree TEXT, base_sha TEXT, head_sha TEXT,
+      accepted_sha TEXT, reviewed_sha TEXT, merged_sha TEXT, contract_version INTEGER, round INTEGER NOT NULL DEFAULT 0,
+      session_id TEXT, block_id TEXT, PRIMARY KEY (flow, id));
+    CREATE TABLE IF NOT EXISTS deps (flow TEXT NOT NULL, task TEXT NOT NULL, dep TEXT NOT NULL, PRIMARY KEY (flow, task, dep));
+    CREATE TABLE IF NOT EXISTS events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, flow TEXT NOT NULL, task TEXT, type TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+      at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+    CREATE TABLE IF NOT EXISTS findings (
+      flow TEXT NOT NULL, task TEXT NOT NULL, round INTEGER NOT NULL, n INTEGER NOT NULL, severity TEXT NOT NULL,
+      file TEXT NOT NULL, line INTEGER, summary TEXT NOT NULL, scenario TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open', reason TEXT, PRIMARY KEY (flow, task, round, n));
+    CREATE TABLE IF NOT EXISTS locks (name TEXT PRIMARY KEY, pid INTEGER NOT NULL);
+  `);
+  return db;
+}
+
+export function tx<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+export function event(db: DatabaseSync, flow: string, task: string | null, type: string, detail = ''): void {
+  db.prepare('INSERT INTO events (flow, task, type, detail) VALUES (?, ?, ?, ?)').run(flow, task, type, detail);
+}
+
+export function tasks(db: DatabaseSync, flow: string): Task[] {
+  const f = db.prepare('SELECT contract_version v FROM flows WHERE id = ?').get(flow) as { v: number } | undefined;
+  if (!f) throw new Error(`no flow "${flow}"`);
+  const rows = db.prepare('SELECT * FROM tasks WHERE flow = ? ORDER BY rowid').all(flow) as unknown as Task[];
+  const deps = db.prepare('SELECT task, dep FROM deps WHERE flow = ? ORDER BY rowid').all(flow) as { task: string; dep: string }[];
+  const byId = new Map(rows.map((t) => [t.id, t]));
+  for (const t of rows) t.deps = deps.filter((d) => d.task === t.id).map((d) => d.dep);
+  const usesContract = (t: Task, seen = new Set<string>()): boolean =>
+    t.deps.some((d) => {
+      if (seen.has(d)) return false;
+      seen.add(d);
+      const dep = byId.get(d)!;
+      return dep.category === 'contract' || usesContract(dep, seen);
+    });
+  for (const t of rows) {
+    t.ready = t.status === 'planned' && t.deps.every((d) => byId.get(d)!.status === 'integrated');
+    t.stale = t.category !== 'contract' && t.status !== 'cancelled' && t.contract_version !== null
+      && t.contract_version < f.v && usesContract(t);
+  }
+  return rows;
+}
+
+export function task(db: DatabaseSync, ref: string): Task {
+  const [flow, id, extra] = ref.split('/');
+  if (!flow || !id || extra) throw new Error(`expected FLOW/TASK, got "${ref}"`);
+  const t = tasks(db, flow).find((x) => x.id === id);
+  if (!t) throw new Error(`no task "${ref}"`);
+  return t;
+}
+
+/** Moves a task, failing if it is no longer in the state the caller saw. */
+export function move(db: DatabaseSync, t: Task, to: Status, detail = '', set: Partial<Task> = {}): void {
+  if (!MOVES[t.status].includes(to)) throw new Error(`${t.flow}/${t.id} is ${t.status}; it can't go to ${to}`);
+  const cols = Object.keys(set);
+  tx(db, () => {
+    const r = db
+      .prepare(`UPDATE tasks SET status = ?${cols.map((c) => `, ${c} = ?`).join('')} WHERE flow = ? AND id = ? AND status = ?`)
+      .run(to, ...(Object.values(set) as (string | number | null)[]), t.flow, t.id, t.status);
+    if (r.changes !== 1) throw new Error(`${t.flow}/${t.id} changed while this command ran; look again`);
+    event(db, t.flow, t.id, to, detail);
+  });
+}
+
+export function validatePlan(plan: Plan, repos: string[], existing: Task[] = []): void {
+  const errors: string[] = [];
+  if (!ID.test(plan.flow ?? '')) errors.push(`flow "${plan.flow}" must be a short slug`);
+  if (!plan.title) errors.push('the plan needs a title');
+  if (!plan.tasks?.length) throw new Error([...errors, 'the plan has no tasks'].join('\n'));
+  const graph = new Map<string, string[]>(existing.map((t) => [t.id, t.deps]));
+  const seen = new Set<string>();
+  for (const t of plan.tasks) {
+    const at = `task ${t.id}:`;
+    if (!ID.test(t.id ?? '')) errors.push(`${at} the id must be a short slug`);
+    if (seen.has(t.id)) errors.push(`${at} duplicate id`);
+    seen.add(t.id);
+    if (!repos.includes(t.repo)) errors.push(`${at} unknown repo "${t.repo}" (${repos.join(', ')})`);
+    for (const k of ['title', 'goal', 'scope'] as const) if (!t[k]) errors.push(`${at} needs ${k}`);
+    if (!Array.isArray(t.done_when) || !t.done_when.length) errors.push(`${at} needs done_when`);
+    if (!CATEGORIES.includes(t.category)) errors.push(`${at} unknown category "${t.category}" (${CATEGORIES.join(', ')})`);
+    else {
+      try {
+        if (reviewFor(t.category, t.complexity, !!t.sensitive).modes.includes('split')) errors.push(`${at} ${t.category} + ${t.complexity} must be split`);
+      } catch (e) { errors.push(`${at} ${(e as Error).message}`); }
+    }
+    graph.set(t.id, t.deps ?? []);
+  }
+  for (const [id, deps] of graph) for (const d of deps) if (!graph.has(d)) errors.push(`task ${id}: unknown dependency "${d}"`);
+  const state = new Map<string, 'open' | 'done'>();
+  const visit = (id: string, path: string[]): void => {
+    if (state.get(id) === 'done') return;
+    if (state.get(id) === 'open') { errors.push(`dependency cycle: ${[...path, id].join(' → ')}`); return; }
+    state.set(id, 'open');
+    for (const d of graph.get(id) ?? []) visit(d, [...path, id]);
+    state.set(id, 'done');
+  };
+  for (const id of graph.keys()) visit(id, []);
+  if (errors.length) throw new Error([...new Set(errors)].join('\n'));
+}
+
+/** Adds or replaces tasks as drafts. Work that has started can't be rewritten under the implementer. */
+export function importPlan(db: DatabaseSync, plan: Plan, repos: string[]): void {
+  const exists = db.prepare('SELECT 1 FROM flows WHERE id = ?').get(plan.flow);
+  const current = exists ? tasks(db, plan.flow) : [];
+  validatePlan(plan, repos, current);
+  for (const t of plan.tasks) {
+    const old = current.find((c) => c.id === t.id);
+    if (old && !['draft', 'planned'].includes(old.status)) throw new Error(`task ${t.id} is ${old.status}; add a new task instead`);
+  }
+  tx(db, () => {
+    db.prepare('INSERT INTO flows (id, title) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title').run(plan.flow, plan.title);
+    for (const t of plan.tasks) {
+      db.prepare(`INSERT INTO tasks (flow, id, repo, title, category, complexity, sensitive, status, tests)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?) ON CONFLICT(flow, id) DO UPDATE SET repo = excluded.repo, title = excluded.title,
+        category = excluded.category, complexity = excluded.complexity, sensitive = excluded.sensitive, status = 'draft', tests = excluded.tests`)
+        .run(plan.flow, t.id, t.repo, t.title, t.category, t.complexity, t.sensitive ? 1 : 0, JSON.stringify(t.tests ?? []));
+      db.prepare('DELETE FROM deps WHERE flow = ? AND task = ?').run(plan.flow, t.id);
+      for (const d of t.deps ?? []) db.prepare('INSERT INTO deps VALUES (?, ?, ?)').run(plan.flow, t.id, d);
+    }
+    event(db, plan.flow, null, 'plan_imported', plan.tasks.map((t) => t.id).join(', '));
+  });
+}
+
+const alive = (pid: number) => {
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+};
+
+/** Serializes work on something shared, such as the API's test database. A dead holder's lock is taken over. */
+export async function withLock<T>(db: DatabaseSync, name: string, fn: () => Promise<T> | T): Promise<T> {
+  let told = false;
+  for (;;) {
+    const holder = tx(db, () => {
+      const l = db.prepare('SELECT pid FROM locks WHERE name = ?').get(name) as { pid: number } | undefined;
+      if (l && alive(l.pid)) return l.pid;
+      db.prepare('INSERT OR REPLACE INTO locks VALUES (?, ?)').run(name, process.pid);
+      return 0;
+    });
+    if (!holder) break;
+    if (!told) console.error(`waiting for lock "${name}" (pid ${holder})`);
+    told = true;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  try { return await fn(); } finally {
+    db.prepare('DELETE FROM locks WHERE name = ? AND pid = ?').run(name, process.pid);
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "worktreeRoot": "~/workspace/pancake-work/.worktrees",
+  "reviewMapSkill": "~/workspace/pancake-work/pancake-work-skills/plugins/review-map/skills/review-map/SKILL.md",
+  "implementerModel": "opus",
+  "reviewer": { "model": "antigravity/gemini-4-neon", "timeoutMinutes": 20 },
+  "maxReviewRounds": 2,
+  "port": 4747,
+  "repos": {
+    "api": {
+      "path": "~/workspace/pancake-work/pancake-work-api",
+      "base": "origin/develop",
+      "link": [".env"],
+      "seed": ["deps", "_build", "priv/native", "native/backup_oprf/target"],
+      "setup": ["mise trust -q mise.toml", "mise exec -- mix deps.get"],
+      "gate": ["mise exec -- mix format --check-formatted"],
+      "testLock": "api-test",
+      "contract": {
+        "command": "mise exec -- mix openapi.spec.yaml --spec WorkcakeWeb.OpenApiSpec --start-app=false --vendor-extensions=false",
+        "files": { "index.yaml": "openapi.yaml", "error_codes.yaml": "priv/error_codes.yml", "notification_payloads.yaml": "priv/notification_payloads.yml" }
+      }
+    },
+    "client": {
+      "path": "~/workspace/pancake-work/pancake-work-client",
+      "base": "origin/develop",
+      "link": [".env"],
+      "seedIgnored": { "exclude": ["(^|/)(build|\\.dart_tool|Pods|ephemeral|\\.symlinks|\\.gradle|\\.idea|xcuserdata|\\.lexical|example|coverage|target)/", "(^|/)\\.aider", "\\.(log|profraw|DS_Store)$", "(^|/)\\.DS_Store$", "(^|/)\\.env", "flutter-plugins", "(^|/)\\.openapi-tmp"] },
+      "setup": ["mise trust -q mise.toml", "mkdir -p build/ios/SourcePackages build/macos/SourcePackages", "mise exec -- flutter pub get"],
+      "gate": ["files=$(git diff --name-only --diff-filter=ACMR \"$TASKFLOW_BASE\" -- '*.dart'); [ -z \"$files\" ] || echo \"$files\" | tr '\\n' '\\0' | xargs -0 mise exec -- dart format --output=none --set-exit-if-changed"],
+      "applyContract": "mise exec -- bash scripts/run_openapi_generator.sh --source local"
+    }
+  }
+}

@@ -55,6 +55,16 @@
 #       stopped, so editor chips work). N: that PR; else the review of the current dir
 #       (review-N worktree, or local changes on its branch); else the repo's latest review.
 #       Rex: "Review: Open Map" in the command palette does the same for the focused pane.
+#
+# peanut taskflow — a coordinator splits a feature into a graph of small tasks; agents implement them
+# in worktrees and Rex tabs, you review, Gemini reviews, and each lands as one commit on feat/<flow>.
+# Start it from Claude Code with /taskflow. Code, config and skill: ~/.dotfiles/taskflow.
+#
+#   peanut taskflow status [FLOW]
+#   peanut taskflow ui
+#       task graph and review inbox in the browser
+#   peanut taskflow help
+#       every command
 set -euo pipefail
 
 PEANUT_ROOT=${PEANUT_ROOT:-$HOME/workspace/pancake-work/.worktrees}
@@ -106,6 +116,8 @@ find_task() {
   echo "$m"
 }
 task_state() { echo "$(state_dir "$1")/$(basename "$1")"; }
+# taskflow keeps its worktrees in $PEANUT_ROOT too, as <flow>--<task>, with its own state.
+is_taskflow() { [[ $(basename "$1") == *--* ]] && [ ! -f "$(task_state "$1")" ]; }
 
 block_alive() { [ -n "$1" ] && rex block inspect "$1" --json >/dev/null 2>&1; }
 window_alive() { [ -n "$1" ] && rex window ls --json 2>/dev/null | jq -e --arg w "$1" '[.. | objects | select(.window_id? == $w)] | length > 0' >/dev/null; }
@@ -269,6 +281,11 @@ cmd_ls() {
         stale - - "not a worktree: rm -rf $wt"
       continue
     fi
+    if is_taskflow "$wt"; then
+      printf '%-34s \033[2m%-9s\033[0m %-7s %-6s %s\n' "$(dir_alias "$(basename "$(dirname "$wt")")")/$(basename "$wt")" \
+        taskflow - - "see: peanut taskflow status"
+      continue
+    fi
     st=$(task_state "$wt"); base=$(st_get "$st" base); agent=$(st_get "$st" agent)
     ahead=$(git -C "$wt" rev-list --count "$base..HEAD" 2>/dev/null || echo '?')
     dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
@@ -286,6 +303,7 @@ cmd_rm() {
   local q="" force=0 keepbranch=0
   while [ $# -gt 0 ]; do case $1 in -f) force=1;; -k) keepbranch=1;; -D) ;; *) q=$1;; esac; shift; done
   local wt st main branch base win agent mode; wt=$(find_task "${q:?task}"); st=$(task_state "$wt")
+  ! is_taskflow "$wt" || die "$(basename "$wt") belongs to taskflow; use: peanut taskflow cleanup FLOW/TASK"
   main=$(st_get "$st" main); branch=$(st_get "$st" branch); base=$(st_get "$st" base)
   win=$(st_get "$st" window); agent=$(st_get "$st" agent); mode=$(st_get "$st" mode)
   if [ $force = 0 ]; then
@@ -764,5 +782,7 @@ case ${1:-help} in
   wt) shift; cmd_wt "$@";;
   release) shift; need git; cmd_release "$@";;
   review) shift; need git; need jq; cmd_review "$@";;
+  taskflow) shift; need node
+    exec node --disable-warning=ExperimentalWarning "$(dirname "$(realpath "$0")")/../taskflow/src/cli.ts" "$@";;
   *) usage;;
 esac
