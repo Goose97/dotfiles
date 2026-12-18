@@ -1,5 +1,8 @@
 (defcfg
-  macos-dev-names-include ("Apple Internal Keyboard / Trackpad")
+  macos-dev-names-include (
+    "Apple Internal Keyboard / Trackpad"
+    "HID Keyboard" ;; external keyboard at home
+  )
 )
 
 (defsrc
