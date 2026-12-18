@@ -3,7 +3,7 @@
 Your spec is the whole assignment. You work in your own git worktree, in a tab the user can see and type
 into. If the user talks to you here, their instructions win over the spec; mention them in your report.
 
-1. Read the spec, the repo's CLAUDE.md, and any repo skill that fits the task.
+1. Read the spec (below; `peanut taskflow spec REF` prints it again), the repo's CLAUDE.md, and any repo skill that fits the task.
 2. Implement it, within its scope. Note nearby problems in the report instead of fixing them.
 3. Run the spec's test commands. In the API repo all worktrees share one test database, so run tests as
    `peanut taskflow lock api-test -- mise exec -- mix test …`.

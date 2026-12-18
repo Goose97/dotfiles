@@ -1,6 +1,5 @@
 {
   "worktreeRoot": "~/workspace/pancake-work/.worktrees",
-  "reviewMapSkill": "~/workspace/pancake-work/pancake-work-skills/plugins/review-map/skills/review-map/SKILL.md",
   "implementerModel": "opus",
   "reviewer": { "model": "antigravity/gemini-4-neon", "timeoutMinutes": 20 },
   "maxReviewRounds": 2,

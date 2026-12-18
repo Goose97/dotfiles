@@ -1,38 +1,39 @@
 import { mkdirSync, readFileSync } from 'node:fs';
-import { parseArgs } from 'node:util';
+import { parseArgs, styleText } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { flowDir, loadConfig, taskDir } from './config.ts';
 import { LEVELS, type Level } from './matrix.ts';
 import * as ops from './ops.ts';
-import { serve } from './server.ts';
-import { event, importPlan, move, open, type Plan, task, tasks, tx, withLock } from './store.ts';
+import { startUi } from './server.ts';
+import { event, importPlan, move, open, type Plan, type Task, task, tasks, tx, withLock } from './store.ts';
 
 const HELP = `peanut taskflow: plan, dispatch, review and integrate agent tasks. REF is FLOW/TASK; "-" reads stdin.
 
 Plan        plan import PLAN.json            add or replace draft tasks
             plan approve FLOW --quote TEXT   the human approved every draft task
-            status [FLOW] [--json]           show REF prints a task's files and findings
+            ls [FLOW] [--json]               every flow and its tasks; show REF prints a task's files and findings
 Implement   start REF...                     worktree, setup, contract, Rex tab (slow: run in background)
             wait FLOW [--since N] [--minutes 30]   until a task is reported or blocked
             message REF TEXT                 tell a running or blocked implementer something
             resume REF                       reopen a closed tab
-Worker      report REF --file F|-            commit first; hands the work back
+Worker      brief REF | spec REF | feedback REF   print instructions and spec, the spec, the latest feedback
+            report REF --file F|-            commit first; hands the work back
             block REF REASON                 stop and ask
             lock NAME -- COMMAND...          run while holding a shared resource
 Review      gate REF                         run the checks
             submit REF --complexity L --file F|- [--behavior-unchanged WHY]
-            review-tab REF                   open review-map in a tab
-            accept REF --quote TEXT          the human accepted it
+            review REF                       reopen the review panes in the implementer's tab; submit opens them
+            accept REF --quote TEXT          the human accepted it; closes its tab
             changes REF --file F|-           send it back
             takeover REF                     the human works in the tab
             ai-review REF                    adversarial review by the other model
             triage REF N confirmed|rejected|escalated --reason TEXT
             approve REF                      every finding is dealt with
-Integrate   integrate REF --file MSG|-       rebase, recheck, one squashed commit on feat/FLOW
+Integrate   integrate REF --file MSG|-       rebase, recheck, one squashed commit on feat/FLOW, then cleanup
             contract apply REF               move a task to the latest contract
             contract ack REF --reason TEXT   an integrated task needs no change for it
-            cancel REF --quote TEXT          cleanup REF removes the worktree and tab
-UI          ui [--port N]`;
+            cancel REF --quote TEXT          then cleanup REF removes the worktree and tab
+UI          ui [FLOW] [--open] [--port N]   keeps running; says so and exits if it is already up`;
 
 const argv = process.argv.slice(2);
 const dash = argv[0] === 'lock' ? argv.indexOf('--') : -1;
@@ -42,7 +43,7 @@ const { positionals: [cmd, ...args], values: o } = parseArgs({
   allowPositionals: true,
   options: {
     quote: { type: 'string' }, file: { type: 'string' }, reason: { type: 'string' }, since: { type: 'string' }, minutes: { type: 'string' },
-    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, open: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   },
 });
 
@@ -80,7 +81,8 @@ async function main(): Promise<void> {
       for (const d of drafts) move(db, d, 'planned', 'plan approved');
       return printFlow(flow);
     }
-    case 'status': {
+    case 'status': // its old name, for sessions that started before the rename
+    case 'ls': {
       const flows = args[0] ? [args[0]] : (db.prepare('SELECT id FROM flows ORDER BY created_at DESC').all() as { id: string }[]).map((f) => f.id);
       if (o.json) return console.log(JSON.stringify(flows.map((f) => ({ flow: f, tasks: tasks(db, f) })), null, 2));
       return flows.forEach(printFlow);
@@ -107,6 +109,9 @@ async function main(): Promise<void> {
       ops.launch(db, c, x, 'Your tab was closed. Check git status and the spec, then continue where you left off.');
       return;
     }
+    case 'brief': return console.log(ops.brief(t()));
+    case 'spec': return console.log(ops.spec(t()));
+    case 'feedback': return console.log(ops.feedback(t()));
     case 'report': ops.report(db, t(), body()); return done(args[0]);
     case 'block': move(db, t(), 'blocked', need(args.slice(1).join(' '), 'REASON')); return done(args[0]);
     case 'lock': {
@@ -124,7 +129,7 @@ async function main(): Promise<void> {
       if (!LEVELS.includes(level)) throw new Error(`complexity is ${LEVELS.join(', ')}`);
       return console.log(ops.submit(db, c, t(), level, body(), o['behavior-unchanged']));
     }
-    case 'review-tab': return ops.reviewTab(c, t());
+    case 'review': return console.log(ops.openReview(db, c, t()));
     case 'accept': ops.accept(db, t(), need(o.quote, '--quote')); return done(args[0]);
     case 'changes': ops.changes(db, c, t(), body()); return done(args[0]);
     case 'takeover': ops.takeover(db, t()); return done(args[0]);
@@ -157,15 +162,24 @@ async function main(): Promise<void> {
     }
     case 'cancel': move(db, t(), 'cancelled', need(o.quote, '--quote')); return done(args[0]);
     case 'cleanup': return ops.cleanup(db, c, t());
-    case 'ui': return serve(db, c, Number(o.port ?? c.port));
+    case 'ui': return startUi(db, c, Number(o.port ?? c.port), args[0], o.open);
     default: throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
   }
 
+  /** The same meaning as in the UI. styleText leaves the color out when the output isn't a terminal. */
+  function color(x: Task): 'red' | 'yellow' | 'green' | 'gray' | 'blue' {
+    if (x.stale || x.status === 'gate_failed') return 'red';
+    const escalated = x.status === 'triage' && ops.findingsOf(db, x).some((f) => f.status === 'escalated');
+    if (['draft', 'inbox', 'blocked'].includes(x.status) || escalated) return 'yellow';
+    if (x.status === 'integrated') return 'green';
+    return x.status === 'cancelled' || (x.status === 'planned' && !x.ready) ? 'gray' : 'blue';
+  }
+
   function printFlow(flow: string): void {
-    console.log(`\n${flow}`);
+    console.log(`\n${styleText('bold', flow)}`);
     for (const x of tasks(db, flow)) {
       const flags = [x.ready && 'READY', x.stale && 'STALE CONTRACT', x.sensitive && 'sensitive'].filter(Boolean).join(' ');
-      console.log(`  ${x.id.padEnd(6)} ${x.status.padEnd(12)} ${x.repo.padEnd(7)} ${`${x.category}/${x.actual_complexity ?? x.complexity}`.padEnd(19)} ${x.title}${x.deps.length ? `  ← ${x.deps.join(', ')}` : ''} ${flags}`);
+      console.log(`  ${x.id.padEnd(14)} ${styleText(color(x), x.status.padEnd(12))} ${x.repo.padEnd(7)} ${`${x.category}/${x.actual_complexity ?? x.complexity}`.padEnd(19)} ${x.title}${x.deps.length ? `  ← ${x.deps.join(', ')}` : ''} ${flags}`);
     }
   }
 }

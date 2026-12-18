@@ -33,9 +33,13 @@ export type Task = {
   contract_version: number | null; round: number; session_id: string | null; block_id: string | null;
   deps: string[]; ready: boolean; stale: boolean;
 };
+/** One point, optionally with sub-points. */
+export type Item = string | { text: string; items: string[] };
+export type Section = { title: string; text?: string; code?: string[]; lang?: string; items?: Item[] };
 export type PlanTask = {
   id: string; repo: string; title: string; category: string; complexity: Level; sensitive?: boolean;
-  deps?: string[]; goal: string; scope: string; done_when: string[]; stop_if?: string[]; tests?: string[]; notes?: string;
+  deps?: string[]; goal: string; scope: { in: Item[]; out: Item[] }; sections?: Section[];
+  done_when: string[]; stop_if?: string[]; tests?: string[]; notes?: Item[];
 };
 export type Plan = { flow: string; title: string; questions?: string[]; tasks: PlanTask[] };
 export type Finding = { severity: string; file: string; line?: number; summary: string; scenario: string };
@@ -128,6 +132,50 @@ export function move(db: DatabaseSync, t: Task, to: Status, detail = '', set: Pa
   });
 }
 
+const MAX_ITEM = 400;
+const MAX_TEXT = 700;
+
+/** Specs are read by a person before anything runs, so text that hides a list or code is refused. */
+function readability(t: PlanTask): string[] {
+  const errors: string[] = [];
+  const prose = (where: string, s: unknown, max: number) => {
+    if (typeof s !== 'string' || !s.trim()) { errors.push(`${where} must be non-empty text`); return; }
+    if (s.length > max) errors.push(`${where} is ${s.length} characters (max ${max}): split it into separate items or sub-items`);
+    if (/\(1\)[\s\S]*\(2\)/.test(s)) errors.push(`${where} has a numbered list inside a sentence: make each point its own item`);
+    if (/\{\s*"[^"]+"\s*:/.test(s.replace(/`[^`]*`/g, ''))) errors.push(`${where} has JSON in prose: put it in a section's "code"`);
+  };
+  const items = (where: string, list: unknown, required = false) => {
+    if (list === undefined && !required) return;
+    if (!Array.isArray(list)) { errors.push(`${where} must be a list`); return; }
+    list.forEach((i, n) => {
+      const at = `${where}[${n + 1}]`;
+      if (typeof i === 'string') return prose(at, i, MAX_ITEM);
+      prose(at, i?.text, MAX_ITEM);
+      if (!Array.isArray(i?.items)) errors.push(`${at} must be text, or {text, items}`);
+      else i.items.forEach((s: unknown, k: number) => prose(`${at}.items[${k + 1}]`, s, MAX_ITEM));
+    });
+  };
+  prose('goal', t.goal, MAX_TEXT);
+  if (!t.scope || typeof t.scope !== 'object') errors.push('scope must be {"in": [...], "out": [...]}');
+  else {
+    items('scope.in', t.scope.in, true);
+    items('scope.out', t.scope.out, true);
+    if (Array.isArray(t.scope.in) && !t.scope.in.length) errors.push('scope.in is empty');
+  }
+  items('done_when', t.done_when, true);
+  items('stop_if', t.stop_if);
+  items('notes', t.notes);
+  if (t.sections !== undefined && !Array.isArray(t.sections)) errors.push('sections must be a list');
+  else (t.sections ?? []).forEach((s, n) => {
+    const at = `sections[${n + 1}]`;
+    if (!s.title) errors.push(`${at} needs a title`);
+    if (s.text !== undefined) prose(`${at}.text`, s.text, MAX_TEXT);
+    if (s.code !== undefined && (!Array.isArray(s.code) || s.code.some((l) => typeof l !== 'string' || l.includes('\n')))) errors.push(`${at}.code must be a list of lines`);
+    items(`${at}.items`, s.items);
+  });
+  return errors;
+}
+
 export function validatePlan(plan: Plan, repos: string[], existing: Task[] = []): void {
   const errors: string[] = [];
   if (!ID.test(plan.flow ?? '')) errors.push(`flow "${plan.flow}" must be a short slug`);
@@ -141,7 +189,8 @@ export function validatePlan(plan: Plan, repos: string[], existing: Task[] = [])
     if (seen.has(t.id)) errors.push(`${at} duplicate id`);
     seen.add(t.id);
     if (!repos.includes(t.repo)) errors.push(`${at} unknown repo "${t.repo}" (${repos.join(', ')})`);
-    for (const k of ['title', 'goal', 'scope'] as const) if (!t[k]) errors.push(`${at} needs ${k}`);
+    if (!t.title) errors.push(`${at} needs title`);
+    errors.push(...readability(t).map((e) => `${at} ${e}`));
     if (!Array.isArray(t.done_when) || !t.done_when.length) errors.push(`${at} needs done_when`);
     if (!CATEGORIES.includes(t.category)) errors.push(`${at} unknown category "${t.category}" (${CATEGORIES.join(', ')})`);
     else {

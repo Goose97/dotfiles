@@ -19,7 +19,6 @@ export type RepoConfig = {
 };
 export type Config = {
   worktreeRoot: string;
-  reviewMapSkill: string;
   implementerModel: string;
   reviewer: { model: string; timeoutMinutes: number };
   maxReviewRounds: number;
@@ -30,7 +29,6 @@ export type Config = {
 export function loadConfig(): Config {
   const c: Config = JSON.parse(readFileSync(process.env.TASKFLOW_CONFIG ?? join(ROOT, 'config/config.json'), 'utf8'));
   c.worktreeRoot = expand(c.worktreeRoot);
-  c.reviewMapSkill = expand(c.reviewMapSkill);
   for (const r of Object.values(c.repos)) r.path = expand(r.path);
   return c;
 }

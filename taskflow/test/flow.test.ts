@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import type { Config } from '../src/config.ts';
+import { commits } from '../src/ops.ts';
 
 // Real git and the real CLI; only Rex and pi are stand-ins.
 const CLI = join(import.meta.dirname, '../../bin/peanut');
@@ -12,7 +14,12 @@ function setup() {
   const bin = join(root, 'bin');
   mkdirSync(bin);
   const script = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/bash\n${body}`); chmodSync(join(bin, name), 0o755); };
-  script('rex', `echo "$@" >> ${root}/rex.log\n[ "$1 $2" = "window new" ] && echo '{"block_ids":["block:aa-11"]}'\nexit 0\n`);
+  script('rex', `echo "$@" >> ${root}/rex.log\n[ "$1 $2" = "window new" ] && rm -f ${root}/closed-block:aa-11 && echo '{"block_ids":["block:aa-11"]}'
+[ "$1 $2" = "block close" ] && touch ${root}/closed-$3
+[ "$1 $2" = "block inspect" ] && { [ -e ${root}/closed-$3 ] && exit 1; echo '{"session_id":"s","block":{"window_id":"w"}}'; }
+[ "$5" = session.new_split ] && rm -f ${root}/closed-block:bb-22 && echo '{"block_ids":["block:bb-22"]}'
+[ "$5" = session.new_layer ] && rm -f ${root}/closed-block:cc-33 && echo '{"block_ids":["block:cc-33"],"layer_id":"l"}'
+exit 0\n`);
   script('pi', `ls -a > ${root}/pi-saw.txt; cat ${root}/review.json\n`);
   const sh = (cwd: string, cmd: string) => {
     const r = spawnSync('bash', ['-c', cmd], { cwd, encoding: 'utf8' });
@@ -24,7 +31,7 @@ function setup() {
     sh(join(root, repo), 'git init -q -b main && git config user.email t@example.com && git config user.name T && printf ".env\\nsdk/\\nopenapi.yaml\\n" > .gitignore && echo v0 > contract && echo base > file && echo SECRET > .env && git add . && git commit -qm init');
   }
   const config = {
-    worktreeRoot: join(root, 'wt'), reviewMapSkill: '/x/SKILL.md', implementerModel: 'opus', reviewer: { model: 'm', timeoutMinutes: 1 }, maxReviewRounds: 2, port: 0,
+    worktreeRoot: join(root, 'wt'), implementerModel: 'opus', reviewer: { model: 'm', timeoutMinutes: 1 }, maxReviewRounds: 2, port: 0,
     repos: {
       api: { path: join(root, 'api'), base: 'main', link: ['.env'], gate: ['! grep -q BAD file'], testLock: 'db', contract: { command: 'cp contract openapi.yaml', files: { 'index.yaml': 'openapi.yaml' } } },
       client: { path: join(root, 'client'), base: 'main', link: ['.env'], applyContract: 'mkdir -p sdk && curl -s -k https://localhost:6001/api/v2/openapi/index.yaml -o sdk/spec' },
@@ -37,7 +44,7 @@ function setup() {
   const fails = (args: string[], why: RegExp, input?: string) => { const r = cli(args, input); assert.notEqual(r.status, 0, args.join(' ')); assert.match(r.stderr, why); };
   const status = (id: string) => JSON.parse(ok(['show', `f/${id}`]));
   const plan = (tasks: object[]) => {
-    writeFileSync(join(root, 'plan.json'), JSON.stringify({ flow: 'f', title: 'F', tasks: tasks.map((t) => ({ title: 'T', goal: 'g', scope: 's', done_when: ['d'], complexity: 'low', ...t })) }));
+    writeFileSync(join(root, 'plan.json'), JSON.stringify({ flow: 'f', title: 'F', tasks: tasks.map((t) => ({ title: 'T', goal: 'g', scope: { in: ['s'], out: [] }, done_when: ['d'], complexity: 'low', ...t })) }));
     return ['plan', 'import', join(root, 'plan.json')];
   };
   const wt = (repo: string, id: string) => join(root, 'wt', repo, `f--${id}`);
@@ -47,7 +54,7 @@ function setup() {
     ok(['gate', `f/${id}`]); ok(['submit', `f/${id}`, '--complexity', 'low', '--file', '-'], 'sum');
     ok(['accept', `f/${id}`, '--quote', 'ok']); review([]); ok(['ai-review', `f/${id}`]); ok(['integrate', `f/${id}`, '--file', '-'], `feat: ${id}`);
   };
-  return { root, sh, ok, fails, status, plan, wt, review, work, land };
+  return { root, config: config as unknown as Config, sh, ok, fails, status, plan, wt, review, work, land };
 }
 const FINDING = { severity: 'high', file: 'file', line: 1, summary: 's', scenario: 'x' };
 
@@ -82,8 +89,10 @@ test('a contract unblocks the client, and a changed contract makes it stale', ()
   f.work('api', 'A1', 'echo one > a && git add . && git commit -qm one && echo two > a');
   f.land('A1');
   assert.equal(f.sh(join(f.root, 'api'), 'git log --format=%s feat/f'), 'feat: A1\nfeat: C2\nfeat: C1\ninit');
+  const landed = commits(f.config, 'f');
+  assert.deepEqual(landed.map((c) => `${c.repo} ${c.subject} +${c.added} -${c.removed}`), ['api feat: A1 +1 -0', 'api feat: C2 +1 -1', 'api feat: C1 +1 -1']);
+  assert.equal(landed[0].sha, f.status('A1').merged_sha);
   assert.equal(f.sh(join(f.root, 'api'), 'git show feat/f:a feat/f:contract'), 'two\nv2');
-  f.ok(['cleanup', 'f/A1']);
   assert.equal(existsSync(f.wt('api', 'A1')), false);
   assert.equal(f.sh(join(f.root, 'api'), 'cat .env && git branch --show-current'), 'SECRET\nmain');
 });
@@ -100,6 +109,9 @@ test('review gates hold', () => {
   f.fails(['gate', 'f/A1'], /^$/);
   assert.equal(f.status('A1').status, 'gate_failed');
   f.ok(['changes', 'f/A1', '--file', '-'], 'fix it');
+  assert.equal(f.ok(['feedback', 'f/A1']).trim(), 'fix it');
+  assert.match(f.ok(['brief', 'f/A1']), /You implement one task[\s\S]*# A1: T/);
+  assert.doesNotMatch(readFileSync(join(f.root, 'rex.log'), 'utf8'), /add-dir/);
   f.work('api', 'A1', 'echo good > file');
   f.ok(['gate', 'f/A1']);
   f.fails(['submit', 'f/A1', '--complexity', 'low', '--behavior-unchanged', 'x', '--file', '-'], /needs human review/, 's');
@@ -112,7 +124,23 @@ test('review gates hold', () => {
   f.sh(f.wt('api', 'A1'), 'git commit -q --allow-empty -m sneaky');
   f.fails(['accept', 'f/A1', '--quote', 'ok'], /moved/);
   f.sh(f.wt('api', 'A1'), `git reset -q --hard ${head}`);
+  const rex = () => readFileSync(join(f.root, 'rex.log'), 'utf8');
+  const opened = (method: string) => [...rex().matchAll(new RegExp(`session.${method} (.*)`, 'g'))].map((m) => JSON.parse(m[1]));
+  const range = () => opened('new_split').at(-1).layout.block.options.command.at(-1).replace('+PrReview ', '');
+  const changed = () => f.sh(f.wt('api', 'A1'), `git diff ${range()}`);
+  // The whole task, however many commits it took.
+  assert.equal(opened('new_split').length, 1);
+  assert.deepEqual([opened('new_split')[0].anchor_id, opened('new_split')[0].side], ['block:aa-11', 'before']);
+  assert.match(changed(), /-base\n\+good/);
+  assert.equal(opened('new_layer')[0].layout.block.label, 'review');
+  assert.equal(opened('new_layer')[0].window_id, 'w');
+  assert.match(rex(), /set_layer_state .*"layer_id":"l","state":"minimized"/);
+  f.ok(['review', 'f/A1']);
+  assert.equal(opened('new_split').length + opened('new_layer').length, 2);
   f.ok(['accept', 'f/A1', '--quote', 'ok']);
+  assert.match(rex(), /block close block:cc-33\n[\s\S]*block close block:bb-22\n[\s\S]*block close block:aa-11\n/);
+  assert.equal(f.status('A1').block_id, null);
+  assert.ok(existsSync(f.wt('api', 'A1')));
 
   writeFileSync(join(f.root, 'review.json'), 'looks good to me');
   f.fails(['ai-review', 'f/A1'], /no JSON/);
@@ -126,6 +154,7 @@ test('review gates hold', () => {
   f.fails(['approve', 'f/A1'], /#1 confirmed/);
   f.fails(['integrate', 'f/A1', '--file', '-'], /not approved/, 'm');
   f.ok(['changes', 'f/A1', '--file', '-'], 'fix #1');
+  assert.match(rex(), /claude .*--resume/);
   f.work('api', 'A1', 'echo better > file');
   f.ok(['gate', 'f/A1']);
   f.ok(['submit', 'f/A1', '--complexity', 'low', '--behavior-unchanged', 'rename', '--file', '-'], 's');
@@ -135,7 +164,8 @@ test('review gates hold', () => {
   f.work('api', 'A1', 'echo best > file');
   f.ok(['gate', 'f/A1']);
   f.fails(['submit', 'f/A1', '--complexity', 'low', '--behavior-unchanged', 'x', '--file', '-'], /needs human review/, 's');
-  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /Changed since you accepted/);
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /Changed since you accepted[\s\S]*Review it in the tab "A1 T"/);
+  assert.match(changed(), /-good\n\+best/);
 });
 
 test('bad plans are refused', () => {
@@ -146,4 +176,16 @@ test('bad plans are refused', () => {
   f.fails(f.plan([{ ...t, category: 'mechanical', complexity: 'high' }]), /must be split/);
   f.fails(f.plan([{ ...t, id: '../x' }]), /short slug/);
   f.fails(f.plan([{ ...t, repo: 'web' }]), /unknown repo/);
+  f.fails(f.plan([{ ...t, scope: 'IN: a. OUT: b.' }]), /scope must be/);
+  f.fails(f.plan([{ ...t, scope: { in: ['(1) one (2) two'], out: [] } }]), /numbered list inside a sentence/);
+  f.fails(f.plan([{ ...t, scope: { in: ['Send { "type": "table" }'], out: [] } }]), /JSON in prose/);
+  f.fails(f.plan([{ ...t, notes: ['x'.repeat(401)] }]), /max 400/);
+});
+
+test('specs keep lists and code readable', () => {
+  const f = setup();
+  f.ok(f.plan([{ id: 'A', repo: 'api', category: 'logic', scope: { in: ['one', { text: 'two', items: ['two a'] }], out: ['three'] },
+    sections: [{ title: 'Shape', lang: 'json', code: ['{', '  "a": 1', '}'], items: ['`a` is a number'] }], notes: ['n'] }]));
+  const spec = readFileSync(join(f.root, 'state/flows/f/tasks/A/spec.md'), 'utf8');
+  assert.ok(spec.includes('## In scope\n- one\n- two\n  - two a\n\n## Out of scope\n- three\n\n## Shape\n```json\n{\n  "a": 1\n}\n```\n\n- `a` is a number\n'), spec);
 });

@@ -3,8 +3,13 @@
 My agent workflow: a coordinator plans a graph of small tasks, implementers work in their own worktrees
 and Rex tabs, I review, Gemini reviews adversarially, and each task lands as one commit on `feat/<flow>`.
 
+Both my guided review (review-map) and the adversarial one run in pi, on `reviewer.model`. For my review, the
+implementer's tab gets nvim with `:PrReview` on the left and review-map in a minimized floating pane (cmd+b).
+Accepting a task closes that tab; its worktree goes once the commit lands, because the adversarial review and
+rebase still need it.
+
 Start Claude Code on Fable and run `/taskflow`, then describe the feature. `peanut taskflow help` lists every command
-and `peanut taskflow ui` shows the graph at http://127.0.0.1:4747.
+The coordinator starts the web UI (http://127.0.0.1:4747) and opens it. `peanut taskflow ui` does it by hand.
 
 | Where | What |
 |---|---|

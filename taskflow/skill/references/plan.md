@@ -10,11 +10,22 @@
       "id": "contract-1", "repo": "api", "category": "contract", "complexity": "medium", "sensitive": false,
       "title": "Join request contract", "deps": [],
       "goal": "What must be true afterwards, and why it matters",
-      "scope": "What is in, and what is explicitly not",
+      "scope": {
+        "in": ["One change per item", { "text": "A change with parts", "items": ["First part", "Second part"] }],
+        "out": ["Something nearby that this task must leave alone"]
+      },
+      "sections": [
+        {
+          "title": "Wire shape", "lang": "json",
+          "text": "Optional lead-in",
+          "code": ["{", "  \"id\": 1,", "  \"state\": \"pending\"", "}"],
+          "items": ["`state` is `pending`, `approved` or `rejected`"]
+        }
+      ],
       "done_when": ["An observable result someone can check"],
       "stop_if": ["A situation where the implementer should ask rather than decide"],
       "tests": ["mise exec -- mix test test/workcake_web/controllers/v2/join_request_test.exs"],
-      "notes": "Files to start from, patterns to follow, repo skills to use"
+      "notes": ["Files to start from", "Patterns to follow", "Repo skills to use"]
     }
   ]
 }
@@ -26,7 +37,17 @@
 - `repo`: `api` or `client`
 - `category`: `contract`, `migration`, `logic`, `ui`, `mechanical`, `integration`
 - `complexity`: `low`, `medium`, `high`. `mechanical` + `high` is refused: split it
+- `sections`: anything else the task needs, such as a wire shape, rules or a list of call sites. Each has a
+  `title` and any of `text`, `code` (a list of lines) and `items`
 - `tests` run with bash from the worktree root, and must pass before the user sees the task
+
+**Write for a person skimming the spec in a browser.** The user approves the plan by reading it.
+
+- One point per item, in a sentence or two. Use sub-items for parts, and never number points inside a sentence.
+- JSON, code and payloads go in a section's `code`, formatted as you would format the file.
+- File paths, identifiers and commands go in backticks.
+- Import refuses text over 400 characters per item or 700 for `goal` and `text`, lists inside a sentence, and
+  JSON in prose. Restructure what it refuses; don't drop detail to fit.
 
 The implementer sees only its own spec and the repo. Put everything it needs in there.
 Importing again replaces tasks that haven't started and makes them drafts again. Include only the

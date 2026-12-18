@@ -10,7 +10,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { type Config, flowDir, ROOT, taskDir } from './config.ts';
 import { type Level, reviewFor } from './matrix.ts';
 import { git, logged, run, tryGit } from './sh.ts';
-import { event, type Finding, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
+import { event, type Finding, type Item, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
 
 export const CLI = 'peanut taskflow';
 const REFS = join(ROOT, 'skill/references');
@@ -20,7 +20,8 @@ const repoRoot = (c: Config, repo: string) => join(c.worktreeRoot, basename(c.re
 export const mainWorktree = (c: Config, repo: string, flow: string) => join(repoRoot(c, repo), `${flow}--main`);
 const contractDir = (flow: string, v: number) => join(flowDir(flow), 'contract', `v${v}`);
 const read = (p: string) => (existsSync(p) ? readFileSync(p, 'utf8') : '');
-const list = (items: string[] | undefined) => (items ?? []).map((i) => `- ${i}`).join('\n');
+const list = (items: Item[] | undefined) =>
+  (items ?? []).map((i) => (typeof i === 'string' ? `- ${i}` : [`- ${i.text}`, ...i.items.map((s) => `  - ${s}`)].join('\n'))).join('\n');
 
 // ---------- plan ----------
 
@@ -39,15 +40,21 @@ function specText(plan: Plan, t: PlanTask): string {
   return `# ${t.id}: ${t.title}
 
 ${t.repo} · ${t.category} · ${t.complexity}${t.sensitive ? ' · sensitive' : ''}
-Part of: ${plan.title}
-Depends on: ${t.deps?.join(', ') || 'nothing'}
+**Part of:** ${plan.title}
+**Depends on:** ${t.deps?.join(', ') || 'nothing'}
 
 ## Goal
 ${t.goal}
 
-## Scope
-${t.scope}
+## In scope
+${list(t.scope.in)}
 
+## Out of scope
+${list(t.scope.out) || 'Nothing called out.'}
+${(t.sections ?? []).map((s) => `
+## ${s.title}
+${[s.text, s.code && `\`\`\`${s.lang ?? ''}\n${s.code.join('\n')}\n\`\`\``, s.items && list(s.items)].filter(Boolean).join('\n\n')}
+`).join('')}
 ## Done when
 ${list(t.done_when)}
 
@@ -59,7 +66,7 @@ ${list(check)}
 
 ## Test commands
 ${t.tests?.length ? t.tests.map((c) => `    ${c}`).join('\n') : 'None given. Say in the report how you checked the work.'}
-${t.notes ? `\n## Notes\n${t.notes}\n` : ''}`;
+${t.notes?.length ? `\n## Notes\n${list(t.notes)}\n` : ''}`;
 }
 
 // ---------- worktrees ----------
@@ -171,14 +178,26 @@ function openTab(label: string, cwd: string, argv: string[]): string {
 }
 export const tabAlive = (id: string | null) => !!id && spawnSync('rex', ['block', 'inspect', id, '--json']).status === 0;
 
-/** Opens the implementer's tab, or reopens it with its conversation intact. */
-export function launch(db: DatabaseSync, c: Config, t: Task, message?: string): void {
+// Agents get their files through these commands. Giving them the folder with --add-dir would make Claude Code
+// ask the user to trust a new directory for every task.
+export const spec = (t: Task) => read(join(taskDir(t.flow, t.id), 'spec.md'));
+export const brief = (t: Task) => `${read(join(REFS, 'implementer.md'))}\nYour task is ${ref(t)}; use that as REF.\n\n---\n\n${spec(t)}`;
+export function feedback(t: Task): string {
   const dir = taskDir(t.flow, t.id);
+  const n = readdirSync(dir).filter((f) => /^feedback-\d+\.md$/.test(f)).length;
+  if (!n) throw new Error(`no feedback for ${ref(t)}`);
+  return read(join(dir, `feedback-${n}.md`));
+}
+
+const tabName = (t: Task) => `${t.id} ${t.title}`.slice(0, 40);
+
+/** Opens the implementer's tab, or reopens it with its conversation intact. With a null message it just waits there. */
+export function launch(db: DatabaseSync, c: Config, t: Task, message?: string | null): void {
   const session = t.session_id ?? randomUUID();
-  const prompt = message ?? `Implement one task. Read ${join(REFS, 'implementer.md')} and then ${join(dir, 'spec.md')}, and start. The task is ${ref(t)} and its command is \`${CLI}\`.`;
-  const block = openTab(`${t.id} ${t.title}`.slice(0, 40), t.worktree!, [
-    'claude', '--add-dir', dir, REFS, '--model', c.implementerModel, '--name', `tf-${t.flow}-${t.id}`,
-    ...(t.session_id ? ['--resume', session] : ['--session-id', session]), '--', prompt,
+  const prompt = message !== undefined ? message : `Implement task ${ref(t)}. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, then start.`;
+  const block = openTab(tabName(t), t.worktree!, [
+    'claude', '--model', c.implementerModel, '--name', `tf-${t.flow}-${t.id}`,
+    ...(t.session_id ? ['--resume', session] : ['--session-id', session]), ...(prompt === null ? [] : ['--', prompt]),
   ]);
   db.prepare('UPDATE tasks SET session_id = ?, block_id = ? WHERE flow = ? AND id = ?').run(session, block, t.flow, t.id);
   event(db, t.flow, t.id, 'tab_opened', block);
@@ -212,7 +231,8 @@ export function changes(db: DatabaseSync, c: Config, t: Task, text: string): voi
   if (t.status === 'triage') event(db, t.flow, t.id, 'fixing_findings');
   else if (['inbox', 'approved'].includes(t.status)) event(db, t.flow, t.id, 'human_changes');
   move(db, t, 'running', `feedback ${n}`);
-  tell(db, c, t, `Read ${file}, address it, commit, and report again with ${CLI} report ${ref(t)}.`);
+  tidy(t, () => closeReview(db, t));
+  tell(db, c, t, `Run \`${CLI} feedback ${ref(t)}\`, address it, commit, and report again with \`${CLI} report ${ref(t)} --file -\`.`);
 }
 
 // ---------- checks ----------
@@ -277,13 +297,75 @@ Diff: \`git -C ${t.worktree} diff ${t.base_sha!.slice(0, 10)}..HEAD\`
 `;
   writeFileSync(join(taskDir(t.flow, t.id), 'packet.md'), text);
   move(db, t, 'inbox', modes.join(' + '), { actual_complexity: level });
-  return text;
+  let where = '';
+  tidy(t, () => {
+    closeReview(db, t); // after a takeover, nvim still shows the previous commit
+    where = openReview(db, c, task(db, ref(t)));
+  }, `submitted, but the review didn't open (retry with "${CLI} review ${ref(t)}")`);
+  return `${text}\n${where}`;
 }
 
-export function reviewTab(c: Config, t: Task): void {
-  if (!t.worktree || !t.base_sha) throw new Error(`${ref(t)} hasn't started`);
-  openTab(`review ${t.id}`, t.worktree, ['claude', '--add-dir', dirname(c.reviewMapSkill), taskDir(t.flow, t.id), '--name', `review-${t.flow}-${t.id}`, '--',
-    `Read ${c.reviewMapSkill} and follow it in local mode with --base ${t.base_sha}. The intent is stated in ${join(taskDir(t.flow, t.id), 'spec.md')}. Don't change any files in this repository.`]);
+/** What the human has yet to see: everything since they last accepted the task, or else the whole task. */
+function unreviewedFrom(t: Task): string {
+  const seen = t.accepted_sha;
+  return seen && seen !== t.head_sha && tryGit(t.worktree!, 'merge-base', '--is-ancestor', seen, t.head_sha!) !== undefined ? seen : t.base_sha!;
+}
+
+/**
+ * Sets up the implementer's tab for the human review: nvim on the left, the implementer on the right and, if the task
+ * calls for it, pi's review-map in a minimized floating pane. That pane's label is what cmd+b looks for
+ * (system/rex/init.lua), as with `peanut review`. Opens only what isn't open yet.
+ */
+export function openReview(db: DatabaseSync, c: Config, t: Task): string {
+  if (t.status !== 'inbox') throw new Error(`${ref(t)} is ${t.status}, not in the inbox`);
+  if (!tabAlive(t.block_id)) {
+    launch(db, c, t, null);
+    t = task(db, ref(t));
+  }
+  const { session_id: session, block: { window_id: window } } = JSON.parse(run('rex', ['block', 'inspect', t.block_id!, '--json']));
+  const call = (method: string, args: object) => run('rex', ['api', 'call', '-s', session, method, JSON.stringify(args)]);
+  // The worktree's own environment, so that links in review-map open in the nvim beside it.
+  const pane = (label: string, ...command: string[]) => ({ block: { label, flavor: 'com.superlogical.terminal.shell', options: {
+    cwd: t.worktree, interactive: true, command: ['sh', '-c', 'eval "$(mise env -s bash 2>/dev/null)"; exec "$0" "$@"', ...command],
+  } } });
+  const open = (type: string) => reviewBlocks(db, t, type).some(tabAlive);
+  if (!open('review_editor_opened')) {
+    const out = JSON.parse(call('session.new_split', { anchor_id: t.block_id, direction: 'horizontal', side: 'before', focus: false,
+      layout: pane('nvim', 'nvim', `+PrReview ${unreviewedFrom(t)}..${t.head_sha}`) }));
+    event(db, t.flow, t.id, 'review_editor_opened', out.block_ids[0]);
+  }
+  const mapped = reviewFor(t.category, t.actual_complexity ?? t.complexity, !!t.sensitive).modes.includes('review-map');
+  if (mapped && !open('review_opened')) {
+    const prompt = `/skill:review-map --local --base ${unreviewedFrom(t)}. The intent is stated in the spec that \`${CLI} spec ${ref(t)}\` prints. Don't change any files in this repository.`;
+    // --no-approve ignores the repo's own pi files, so pi doesn't ask to trust a new directory for every task.
+    const out = JSON.parse(call('session.new_layer', { window_id: window, bounds: [0.08, 0.06, 0.84, 0.88], focus: false,
+      layout: pane('review', 'pi', '--no-approve', '--model', c.reviewer.model, '--name', `review-${t.flow}-${t.id}`, '--', prompt) }));
+    event(db, t.flow, t.id, 'review_opened', out.block_ids[0]);
+    call('session.set_layer_state', { layer_id: out.layer_id, state: 'minimized' });
+  }
+  return `Review it in the tab "${tabName(t)}": nvim on the left, the implementer on the right${mapped ? ', review-map behind cmd+b' : ''}`;
+}
+
+const reviewBlocks = (db: DatabaseSync, t: Task, type: string) =>
+  (db.prepare('SELECT detail FROM events WHERE flow = ? AND task = ? AND type = ?').all(t.flow, t.id, type) as { detail: string }[]).map((r) => r.detail);
+const closeBlock = (id: string | null) => { if (tabAlive(id)) run('rex', ['block', 'close', id!]); };
+const closeMap = (db: DatabaseSync, t: Task) => reviewBlocks(db, t, 'review_opened').forEach(closeBlock);
+function closeReview(db: DatabaseSync, t: Task): void {
+  closeMap(db, t);
+  reviewBlocks(db, t, 'review_editor_opened').forEach(closeBlock);
+}
+
+/** Closes the implementer's tab, with the review panes in it. The session ID stays, so `tell` can reopen the implementer's conversation. */
+function closeTabs(db: DatabaseSync, t: Task): void {
+  closeReview(db, t);
+  closeBlock(t.block_id);
+  // Forgotten, so that `wait` doesn't report a tab we closed ourselves while it is being reopened.
+  db.prepare('UPDATE tasks SET block_id = NULL WHERE flow = ? AND id = ?').run(t.flow, t.id);
+}
+
+/** Trouble with panes or worktrees must not make a step that already happened look like it failed. */
+function tidy(t: Task, what: () => void, problem = 'cleanup incomplete'): void {
+  try { what(); } catch (e) { console.error(`${ref(t)}: ${problem}: ${(e as Error).message}`); }
 }
 
 const decide = (t: Task, text: string) => appendFileSync(join(taskDir(t.flow, t.id), 'decisions.md'), `- ${text}\n`);
@@ -293,11 +375,15 @@ export function accept(db: DatabaseSync, t: Task, quote: string): void {
   if (assertCommitted(t) !== t.head_sha) throw new Error('the branch moved since it was submitted; it needs a new report');
   move(db, t, 'ai_review', `accepted: "${quote}"`, { accepted_sha: t.head_sha });
   decide(t, `Accepted ${t.head_sha!.slice(0, 10)}: ${quote}`);
+  // The worktree stays until integration: the AI review, any fixes and the rebase need it.
+  tidy(t, () => closeTabs(db, t));
 }
 
 export function takeover(db: DatabaseSync, t: Task): void {
   event(db, t.flow, t.id, 'takeover');
   move(db, t, 'running', 'human takeover');
+  // nvim stays: the human is about to work in this tab.
+  tidy(t, () => closeMap(db, t));
 }
 
 // ---------- AI review ----------
@@ -373,7 +459,7 @@ export async function integrate(db: DatabaseSync, c: Config, t: Task, message: s
   if (t.status !== 'approved') throw new Error(`${ref(t)} is ${t.status}, not approved`);
   if (t.stale) throw new Error('the contract changed since this task started; run "contract apply", then have it re-reviewed');
   const main = mainWorktree(c, t.repo, t.flow);
-  return withLock(db, `integrate-${t.repo}-${t.flow}`, async () => {
+  const merged = await withLock(db, `integrate-${t.repo}-${t.flow}`, async () => {
     if (assertCommitted(t) !== t.reviewed_sha) throw new Error('the branch is not at the reviewed commit');
     if (git(main, 'status', '--porcelain')) throw new Error(`uncommitted changes in ${main}`);
     if (git(main, 'branch', '--show-current') !== flowBranch(t.flow)) throw new Error(`${main} is not on ${flowBranch(t.flow)}`);
@@ -406,6 +492,21 @@ export async function integrate(db: DatabaseSync, c: Config, t: Task, message: s
     move(db, t, 'integrated', sha.slice(0, 10), { merged_sha: sha });
     return sha;
   });
+  tidy(t, () => cleanup(db, c, task(db, ref(t))));
+  return merged;
+}
+
+export type Commit = { repo: string; sha: string; at: string; subject: string; added: number; removed: number };
+/** What is on each repo's feature branch and not on its base, newest first. Read from git, so it includes commits made by hand. */
+export function commits(c: Config, flow: string): Commit[] {
+  return Object.entries(c.repos).flatMap(([repo, r]) => {
+    const log = tryGit(r.path, 'log', '--first-parent', '--shortstat', '--format=%x1e%H%x1f%cI%x1f%s%x1f', `refs/heads/${flowBranch(flow)}`, '--not', r.base, '--');
+    return (log ?? '').split('\x1e').slice(1).map((entry) => {
+      const [sha, at, subject, stat] = entry.split('\x1f');
+      const count = (word: string) => Number(stat.match(new RegExp(`(\\d+) ${word}`))?.[1] ?? 0);
+      return { repo, sha, at, subject, added: count('insertion'), removed: count('deletion') };
+    });
+  });
 }
 
 export function message(db: DatabaseSync, c: Config, t: Task, text: string): void {
@@ -417,7 +518,7 @@ export function message(db: DatabaseSync, c: Config, t: Task, text: string): voi
 export function cleanup(db: DatabaseSync, c: Config, t: Task): void {
   if (!['integrated', 'cancelled'].includes(t.status)) throw new Error(`${ref(t)} is ${t.status}`);
   if (t.worktree && existsSync(t.worktree)) git(c.repos[t.repo].path, 'worktree', 'remove', t.worktree);
-  if (tabAlive(t.block_id)) run('rex', ['block', 'close', t.block_id!]);
+  closeTabs(db, t);
   event(db, t.flow, t.id, 'cleaned_up', `branch ${t.branch} kept`);
 }
 

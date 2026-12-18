@@ -60,9 +60,10 @@
 # in worktrees and Rex tabs, you review, Gemini reviews, and each lands as one commit on feat/<flow>.
 # Start it from Claude Code with /taskflow. Code, config and skill: ~/.dotfiles/taskflow.
 #
-#   peanut taskflow status [FLOW]
-#   peanut taskflow ui
-#       task graph and review inbox in the browser
+#   peanut taskflow ls [FLOW]
+#       every flow and the status of its tasks
+#   peanut taskflow ui [FLOW] [--open]
+#       task graph and review inbox in the browser (the /taskflow session starts it for you)
 #   peanut taskflow help
 #       every command
 set -euo pipefail
@@ -283,7 +284,7 @@ cmd_ls() {
     fi
     if is_taskflow "$wt"; then
       printf '%-34s \033[2m%-9s\033[0m %-7s %-6s %s\n' "$(dir_alias "$(basename "$(dirname "$wt")")")/$(basename "$wt")" \
-        taskflow - - "see: peanut taskflow status"
+        taskflow - - "see: peanut taskflow ls"
       continue
     fi
     st=$(task_state "$wt"); base=$(st_get "$st" base); agent=$(st_get "$st" agent)
