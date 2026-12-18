@@ -88,9 +88,16 @@ For `screenshots`, include the paths. Then wait for one of:
 | The user | You |
 |---|---|
 | accepts | `accept REF --quote "…"`, then step 4 |
+| accepts, and says they added commits | see below, then step 4 |
 | wants changes | `changes REF --file -` with their points, not your reinterpretation |
 | wants to take over | `takeover REF`, and name the tab. The implementer reports again when they're done |
 | says the task is wrong | `cancel REF --quote "…"`, then import new tasks and re-import drafts that depended on it |
+
+**Accepted with their own commits** ("accept X, I added two commits"): their message covers the takeover and
+the acceptance, so do it all in one go. Read the commits since the submitted one (`head_sha` in `show REF`), then
+run `takeover`, `report` (you write it, from those commits; don't wake the implementer), `gate`, `submit`, and
+`accept` with their words. Stop and ask instead of accepting if the worktree is dirty, the gate fails, or the
+commits don't match what they said.
 
 Every task gets the user's review, including low-complexity mechanical ones.
 
