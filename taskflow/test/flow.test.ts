@@ -20,6 +20,7 @@ function setup() {
 [ "$5" = session.new_split ] && rm -f ${root}/closed-block:bb-22 && echo '{"block_ids":["block:bb-22"]}'
 [ "$5" = session.new_layer ] && rm -f ${root}/closed-block:cc-33 && echo '{"block_ids":["block:cc-33"],"layer_id":"l"}'
 exit 0\n`);
+  script('mise', `echo '{"FROM_MISE":"yes"}'\n`);
   script('pi', `ls -a > ${root}/pi-saw.txt; cat ${root}/review.json\n`);
   const sh = (cwd: string, cmd: string) => {
     const r = spawnSync('bash', ['-c', cmd], { cwd, encoding: 'utf8' });
@@ -33,7 +34,7 @@ exit 0\n`);
   const config = {
     worktreeRoot: join(root, 'wt'), implementerModel: 'opus', reviewer: { model: 'm', timeoutMinutes: 1 }, maxReviewRounds: 2, port: 0,
     repos: {
-      api: { path: join(root, 'api'), base: 'main', link: ['.env'], gate: ['! grep -q BAD file'], testLock: 'db', contract: { command: 'cp contract openapi.yaml', files: { 'index.yaml': 'openapi.yaml' } } },
+      api: { path: join(root, 'api'), base: 'main', link: ['.env'], gate: ['[ "$FROM_MISE" = yes ]', '! grep -q BAD file'], testLock: 'db', contract: { command: 'cp contract openapi.yaml', files: { 'index.yaml': 'openapi.yaml' } } },
       client: { path: join(root, 'client'), base: 'main', link: ['.env'], applyContract: 'mkdir -p sdk && curl -s -k https://localhost:6001/api/v2/openapi/index.yaml -o sdk/spec' },
     },
   };
@@ -131,6 +132,7 @@ test('review gates hold', () => {
   // The whole task, however many commits it took.
   assert.equal(opened('new_split').length, 1);
   assert.deepEqual([opened('new_split')[0].anchor_id, opened('new_split')[0].side], ['block:aa-11', 'before']);
+  assert.equal(opened('new_split')[0].ratio, 2 / 3);
   assert.match(changed(), /-base\n\+good/);
   assert.equal(opened('new_layer')[0].layout.block.label, 'review');
   assert.equal(opened('new_layer')[0].window_id, 'w');

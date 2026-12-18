@@ -237,9 +237,15 @@ export function changes(db: DatabaseSync, c: Config, t: Task, text: string): voi
 
 // ---------- checks ----------
 
+/** The worktree's mise environment, so that a check finds the repo's tools with or without `mise exec`. */
+function miseEnv(wt: string): Record<string, string> {
+  const r = spawnSync('mise', ['env', '--json'], { cwd: wt, encoding: 'utf8' });
+  return r.status === 0 ? JSON.parse(r.stdout) : {};
+}
+
 async function checks(db: DatabaseSync, c: Config, t: Task, log: string): Promise<string | null> {
   const r = c.repos[t.repo];
-  const env = { TASKFLOW_BASE: t.base_sha! };
+  const env = { ...miseEnv(t.worktree!), TASKFLOW_BASE: t.base_sha! };
   for (const g of r.gate ?? []) if (await logged(g, t.worktree!, log, env)) return g;
   const runTests = async () => {
     for (const g of JSON.parse(t.tests) as string[]) if (await logged(g, t.worktree!, log, env)) return g;
@@ -312,7 +318,7 @@ function unreviewedFrom(t: Task): string {
 }
 
 /**
- * Sets up the implementer's tab for the human review: nvim on the left, the implementer on the right and, if the task
+ * Sets up the implementer's tab for the human review: nvim on the left two thirds, the implementer on the right and, if the task
  * calls for it, pi's review-map in a minimized floating pane. That pane's label is what cmd+b looks for
  * (system/rex/init.lua), as with `peanut review`. Opens only what isn't open yet.
  */
@@ -330,7 +336,7 @@ export function openReview(db: DatabaseSync, c: Config, t: Task): string {
   } } });
   const open = (type: string) => reviewBlocks(db, t, type).some(tabAlive);
   if (!open('review_editor_opened')) {
-    const out = JSON.parse(call('session.new_split', { anchor_id: t.block_id, direction: 'horizontal', side: 'before', focus: false,
+    const out = JSON.parse(call('session.new_split', { anchor_id: t.block_id, direction: 'horizontal', side: 'before', ratio: 2 / 3, focus: false,
       layout: pane('nvim', 'nvim', `+PrReview ${unreviewedFrom(t)}..${t.head_sha}`) }));
     event(db, t.flow, t.id, 'review_editor_opened', out.block_ids[0]);
   }
