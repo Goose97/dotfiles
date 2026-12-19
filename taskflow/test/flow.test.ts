@@ -95,7 +95,41 @@ test('a contract unblocks the client, and a changed contract makes it stale', ()
   assert.equal(landed[0].sha, f.status('A1').merged_sha);
   assert.equal(f.sh(join(f.root, 'api'), 'git show feat/f:a feat/f:contract'), 'two\nv2');
   assert.equal(existsSync(f.wt('api', 'A1')), false);
+  assert.equal(f.sh(join(f.root, 'api'), 'git branch --list "taskflow/*"'), '');
   assert.equal(f.sh(join(f.root, 'api'), 'cat .env && git branch --show-current'), 'SECRET\nmain');
+});
+
+test('the feature branch has no worktree, and follows the checkout that has it', () => {
+  const f = setup();
+  const api = join(f.root, 'api');
+  f.ok(f.plan(['A1', 'A2', 'A3'].map((id) => ({ id, repo: 'api', category: 'logic' }))));
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1', 'f/A2', 'f/A3']);
+  assert.equal(existsSync(join(f.root, 'wt', 'api', 'f--main')), false);
+
+  // Checked out nowhere: only the ref moves, and the repo's own checkout is left alone.
+  f.work('api', 'A1', 'echo one > a');
+  f.land('A1');
+  assert.equal(f.sh(api, 'git show feat/f:a && git branch --show-current && git status --porcelain'), 'one\nmain');
+
+  // Checked out in the repo: the files follow, and an unrelated uncommitted change stays.
+  f.sh(api, 'git checkout -q feat/f && echo mine >> contract');
+  f.work('api', 'A2', 'echo two > b');
+  f.land('A2');
+  assert.equal(f.sh(api, 'cat a b && git status --porcelain'), 'one\ntwo\n M contract');
+  assert.equal(f.sh(api, 'git rev-parse HEAD'), f.status('A2').merged_sha);
+
+  // A change the commit would overwrite stops it. Nothing moves, and it lands once the change is out of the way.
+  f.sh(api, 'echo clash > c');
+  f.work('api', 'A3', 'echo three > c');
+  f.ok(['gate', 'f/A3']); f.ok(['submit', 'f/A3', '--complexity', 'low', '--file', '-'], 's'); f.ok(['accept', 'f/A3', '--quote', 'ok']);
+  f.review([]); f.ok(['ai-review', 'f/A3']);
+  f.fails(['integrate', 'f/A3', '--file', '-'], /can't take the commit/, 'feat: A3');
+  assert.equal(f.status('A3').status, 'approved');
+  assert.equal(f.sh(api, 'git rev-parse HEAD'), f.status('A2').merged_sha);
+  f.sh(api, 'rm c');
+  f.ok(['integrate', 'f/A3', '--file', '-'], 'feat: A3');
+  assert.equal(f.sh(api, 'cat c && git log --format=%s && git status --porcelain'), 'three\nfeat: A3\nfeat: A2\nfeat: A1\ninit\n M contract');
 });
 
 test('review gates hold', () => {

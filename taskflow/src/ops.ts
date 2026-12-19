@@ -17,7 +17,6 @@ const REFS = join(ROOT, 'skill/references');
 export const ref = (t: Task) => `${t.flow}/${t.id}`;
 export const flowBranch = (flow: string) => `feat/${flow}`;
 const repoRoot = (c: Config, repo: string) => join(c.worktreeRoot, basename(c.repos[repo].path));
-export const mainWorktree = (c: Config, repo: string, flow: string) => join(repoRoot(c, repo), `${flow}--main`);
 const contractDir = (flow: string, v: number) => join(flowDir(flow), 'contract', `v${v}`);
 const read = (p: string) => (existsSync(p) ? readFileSync(p, 'utf8') : '');
 const list = (items: Item[] | undefined) =>
@@ -71,18 +70,37 @@ ${t.notes?.length ? `\n## Notes\n${list(t.notes)}\n` : ''}`;
 
 // ---------- worktrees ----------
 
+const flowTip = (c: Config, repo: string, flow: string) => tryGit(c.repos[repo].path, 'rev-parse', '--verify', '--quiet', `refs/heads/${flowBranch(flow)}`);
+
+/**
+ * The feature branch is only a branch: it has no worktree of its own, so the human can check it out in the repo
+ * itself, with its build cache and services, or leave it alone. Returns its tip.
+ */
 function ensureFlowBranch(c: Config, repo: string, flow: string): string {
   const r = c.repos[repo];
-  const wt = mainWorktree(c, repo, flow);
-  if (existsSync(wt)) return wt;
-  mkdirSync(dirname(wt), { recursive: true });
-  const branch = flowBranch(flow);
-  if (tryGit(r.path, 'rev-parse', '--verify', `refs/heads/${branch}`)) git(r.path, 'worktree', 'add', wt, branch);
-  else {
-    if (r.base.startsWith('origin/')) git(r.path, 'fetch', '--quiet', 'origin', r.base.slice('origin/'.length));
-    git(r.path, 'worktree', 'add', '--no-track', '-b', branch, wt, r.base);
+  const tip = flowTip(c, repo, flow);
+  if (tip) return tip;
+  if (r.base.startsWith('origin/')) git(r.path, 'fetch', '--quiet', 'origin', r.base.slice('origin/'.length));
+  git(r.path, 'branch', '--no-track', flowBranch(flow), r.base);
+  return flowTip(c, repo, flow)!;
+}
+
+/** The worktree that has `branch` checked out, if any: the repo itself or one made by hand. */
+function checkedOutAt(repo: string, branch: string): string | undefined {
+  return git(repo, 'worktree', 'list', '--porcelain').split('\n\n')
+    .find((w) => w.split('\n').includes(`branch refs/heads/${branch}`))?.match(/^worktree (.+)$/m)?.[1];
+}
+
+/**
+ * Moves the feature branch from `onto` to `sha`, its child. Where the branch is checked out it is fast-forwarded
+ * there, so the files follow and unrelated uncommitted changes stay; otherwise only the ref moves.
+ */
+function advance(repo: string, branch: string, sha: string, onto: string): void {
+  const at = checkedOutAt(repo, branch);
+  if (!at) return void git(repo, 'update-ref', `refs/heads/${branch}`, sha, onto);
+  try { git(at, 'merge', '--ff-only', '--quiet', sha); } catch (e) {
+    throw new Error(`${at} has ${branch} checked out and can't take the commit: commit or stash the changes it would overwrite, then integrate again\n${(e as Error).message}`);
   }
-  return wt;
 }
 
 /** Brings over what git doesn't: env files as links, build output as copy-on-write clones. */
@@ -152,10 +170,10 @@ export async function start(db: DatabaseSync, c: Config, t: Task): Promise<void>
   const retry = t.status === 'blocked' && !t.session_id;
   if (!t.ready && !retry) throw new Error(`${ref(t)} isn't ready (${t.status}; needs ${t.deps.join(', ') || 'plan approval'})`);
   const r = c.repos[t.repo];
-  const main = ensureFlowBranch(c, t.repo, t.flow);
+  const tip = ensureFlowBranch(c, t.repo, t.flow);
   const branch = `taskflow/${t.flow}/${t.id}`;
   const wt = join(repoRoot(c, t.repo), `${t.flow}--${t.id}`);
-  const base = t.base_sha ?? git(main, 'rev-parse', 'HEAD');
+  const base = t.base_sha ?? tip;
   move(db, t, 'running', 'preparing worktree', { branch, worktree: wt, base_sha: base });
   try {
     if (!existsSync(wt)) git(r.path, 'worktree', 'add', '--no-track', '-b', branch, wt, base);
@@ -487,17 +505,17 @@ export function approve(db: DatabaseSync, t: Task): void {
 export async function integrate(db: DatabaseSync, c: Config, t: Task, message: string): Promise<string> {
   if (t.status !== 'approved') throw new Error(`${ref(t)} is ${t.status}, not approved`);
   if (t.stale) throw new Error('the contract changed since this task started; run "contract apply", then have it re-reviewed');
-  const main = mainWorktree(c, t.repo, t.flow);
+  const repo = c.repos[t.repo].path;
+  const branch = flowBranch(t.flow);
   const merged = await withLock(db, `integrate-${t.repo}-${t.flow}`, async () => {
     if (assertCommitted(t) !== t.reviewed_sha) throw new Error('the branch is not at the reviewed commit');
-    if (git(main, 'status', '--porcelain')) throw new Error(`uncommitted changes in ${main}`);
-    if (git(main, 'branch', '--show-current') !== flowBranch(t.flow)) throw new Error(`${main} is not on ${flowBranch(t.flow)}`);
-    const onto = git(main, 'rev-parse', 'HEAD');
+    const onto = flowTip(c, t.repo, t.flow);
+    if (!onto) throw new Error(`${branch} is gone from ${repo}`);
     const log = join(taskDir(t.flow, t.id), 'integrate.log');
     if (onto !== t.base_sha) {
       try { git(t.worktree!, 'rebase', '--onto', onto, t.base_sha!); } catch (e) {
         tryGit(t.worktree!, 'rebase', '--abort');
-        throw new Error(`rebase onto ${flowBranch(t.flow)} conflicts; send it back with "changes"\n${(e as Error).message}`);
+        throw new Error(`rebase onto ${branch} conflicts; send it back with "changes"\n${(e as Error).message}`);
       }
       const head = git(t.worktree!, 'rev-parse', 'HEAD');
       const rebased = { ...t, base_sha: onto, head_sha: head };
@@ -511,12 +529,11 @@ export async function integrate(db: DatabaseSync, c: Config, t: Task, message: s
     }
     const v = flowVersion(db, t.flow) + 1;
     if (t.category === 'contract') await snapshotContract(c, t.repo, t.worktree!, contractDir(t.flow, v), log);
-    git(main, 'merge', '--squash', t.branch!);
-    try { run('git', ['commit', '-F', '-'], main, message); } catch (e) {
-      git(main, 'reset', '--hard', onto);
-      throw e;
-    }
-    const sha = git(main, 'rev-parse', 'HEAD');
+    // The task sits on the branch's tip and was checked there, so its tree is the squashed result: no checkout needed.
+    const head = git(t.worktree!, 'rev-parse', 'HEAD');
+    if (git(repo, 'rev-parse', `${head}^{tree}`) === git(repo, 'rev-parse', `${onto}^{tree}`)) throw new Error(`${ref(t)} changes nothing on ${branch}`);
+    const sha = run('git', ['commit-tree', `${head}^{tree}`, '-p', onto, '-F', '-'], repo, message).trim();
+    advance(repo, branch, sha, onto);
     if (t.category === 'contract') db.prepare('UPDATE flows SET contract_version = ? WHERE id = ?').run(v, t.flow);
     move(db, t, 'integrated', sha.slice(0, 10), { merged_sha: sha });
     return sha;
@@ -548,7 +565,9 @@ export function cleanup(db: DatabaseSync, c: Config, t: Task): void {
   if (!['integrated', 'cancelled'].includes(t.status)) throw new Error(`${ref(t)} is ${t.status}`);
   if (t.worktree && existsSync(t.worktree)) git(c.repos[t.repo].path, 'worktree', 'remove', t.worktree);
   closeTabs(db, t);
-  event(db, t.flow, t.id, 'cleaned_up', `branch ${t.branch} kept`);
+  // An integrated task's work is on the feature branch, as one commit. A cancelled task's is nowhere else.
+  const gone = t.status === 'integrated' && !!t.branch && tryGit(c.repos[t.repo].path, 'branch', '-D', t.branch) !== undefined;
+  event(db, t.flow, t.id, 'cleaned_up', `branch ${t.branch} ${gone ? 'deleted' : 'kept'}`);
 }
 
 /** Blocks until an implementer needs the coordinator, so it can run as a background command. */

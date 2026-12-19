@@ -19,7 +19,7 @@ The coordinator starts the web UI (http://127.0.0.1:4747) and opens it. `peanut 
 | `config/matrix.json` | Category × complexity → what my review consists of |
 | `config/config.json` | Models, repos, worktree setup, checks |
 | `~/.local/state/taskflow` | SQLite state, plus specs, reports, packets and reviews as files |
-| `~/workspace/pancake-work/.worktrees` | One worktree per task, and `<flow>--main` for the feature branch |
+| `~/workspace/pancake-work/.worktrees` | One worktree per task. `feat/<flow>` has none: check it out in the repo itself when you want to run it |
 
 Needs Node 24+, Rex, Claude Code and pi. No npm dependencies. `npm test` runs the whole flow against
 throwaway git repos, with stand-ins for Rex and pi.

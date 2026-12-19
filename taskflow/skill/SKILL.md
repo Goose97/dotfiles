@@ -33,7 +33,8 @@ Write a plan as JSON (format in `references/plan.md`), then `peanut taskflow pla
 - **Contract first.** If the client needs something new from the API, the first task is `contract`:
   schemas, operation, route, error codes, socket events and notification payloads, with handlers
   that return 501. API logic and client tasks both depend on it, not on each other. Finish with an
-  `integration` task that runs both against each other.
+  `integration` task that runs both against each other. The user does that task themselves (step 2), so
+  write its spec as a checklist for a person: what to run, what to look at, what would count as broken.
 - **One category per task.** If it needs two, split it. Each task must leave its branch working and
   make sense as one commit.
 - **Aim for diffs a person can review in about 15 minutes.** Generated code doesn't count.
@@ -48,6 +49,12 @@ that the specs are open in the browser. Then stop and wait for approval.
 
 `peanut taskflow start REF` for READY tasks, in the background because setup is slow. Keep at most three
 tasks between start and the user's acceptance, since the user's review is the bottleneck.
+
+**The integration task is the user's. Never `start` it:** running both apps together is slow for an
+implementer, and the user checks the result anyway. It stays in the graph. When it becomes READY, hand it
+over instead of dispatching it: show the user its spec (`peanut taskflow spec REF`), tell them to check
+out `feat/FLOW` in each repo, and say it is waiting on them. What they find comes back as new tasks you
+plan, not as fixes on this one.
 
 Then run `peanut taskflow wait FLOW --since N` in the background and end your turn. It exits when a task is
 reported or blocked, or after a while with nothing. Pass on the `--since` it prints. If nothing
@@ -122,7 +129,11 @@ everything rejected, `approve REF`.
 
 `peanut taskflow integrate REF --file -` with the commit message: conventional title matching the repo's
 history, why it was needed, and your usual commit attribution. It rebases, reruns the checks and adds one
-commit to `feat/FLOW`, then removes the task's worktree and anything of its still open. If it prints `cleanup incomplete`,
+commit to `feat/FLOW`. That branch has no worktree of its own: the user may have it checked out in the repo
+itself, where the commit is fast-forwarded in. If it says the checkout can't take the commit, the user has
+uncommitted changes it would overwrite: tell them, and integrate again once they are out of the way.
+
+Then it removes the task's worktree and anything of its still open. If it prints `cleanup incomplete`,
 the commit still landed: fix the cause and run `peanut taskflow cleanup REF`. Cancelled tasks also need
 `cleanup`. Then start whatever became READY.
 
