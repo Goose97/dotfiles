@@ -199,6 +199,28 @@ rex.action{
   run   = function() send_to_flutter("R") end,
 }
 
+-- kanata only grabs keyboards present when it starts, so run this after
+-- reconnecting the external one. Opens a pane because sudo asks for a password.
+rex.action{
+  name  = "kanata_restart",
+  title = "Kanata: Restart",
+  run   = function()
+    rex.session.new_layer{
+      bounds = { 0.3, 0.35, 0.4, 0.3 },
+      focus  = true,
+      layout = { block = {
+        flavor  = "com.superlogical.terminal.shell",
+        label   = "kanata",
+        options = {
+          shell   = "none",
+          -- Ends on success; stays open on failure so the error is readable
+          command = { "/bin/zsh", "-c", "sudo launchctl kickstart -k system/dev.kanata || { echo 'Restart failed, press Enter to close'; read; }" },
+        },
+      } },
+    }
+  end,
+}
+
 -- Command palette on cmd+p (replaces the default Go to Anything binding);
 -- shift+cmd+p no longer opens it
 rex.bind("cmd+p", "client.palette.toggle")
