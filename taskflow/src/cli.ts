@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, openSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { parseArgs, styleText } from 'node:util';
-import { spawnSync } from 'node:child_process';
-import { flowDir, loadConfig, taskDir } from './config.ts';
+import { spawn, spawnSync } from 'node:child_process';
+import { choosePreset, currentHarness, flowDir, loadConfig, stateDir, taskDir } from './config.ts';
 import { LEVELS, type Level } from './matrix.ts';
 import * as ops from './ops.ts';
 import { startUi } from './server.ts';
@@ -9,7 +10,10 @@ import { event, importPlan, move, open, type Plan, type Task, task, tasks, tx, w
 
 const HELP = `peanut taskflow: plan, dispatch, review and integrate agent tasks. REF is FLOW/TASK; "-" reads stdin.
 
-Plan        plan import PLAN.json            add or replace draft tasks
+Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. The preset says who implements and
+                                             reviews: for a new flow, by default the one made for the harness running
+                                             this; for an existing one, --preset changes it for tasks not started yet
+            presets                          the presets in config.json
             plan approve FLOW --quote TEXT   the human approved every draft task
             ls [FLOW] [--json]               every flow and its tasks; show REF prints a task's files and findings
 Implement   start REF...                     worktree, setup, contract, Rex tab (slow: run in background)
@@ -35,7 +39,8 @@ Integrate   integrate REF --file MSG|-       rebase, recheck, one squashed commi
             contract apply REF               move a task to the latest contract
             contract ack REF --reason TEXT   an integrated task needs no change for it
             cancel REF --quote TEXT          then cleanup REF removes the worktree and tab
-UI          ui [FLOW] [--open] [--port N]   keeps running; says so and exits if it is already up`;
+UI          ui [FLOW] [--open] [--port N] [--detach]   keeps running; says so and exits if it is already up.
+                                             --detach: runs on by itself, for harnesses without background commands`;
 
 const argv = process.argv.slice(2);
 const dash = argv[0] === 'lock' ? argv.indexOf('--') : -1;
@@ -45,7 +50,7 @@ const { positionals: [cmd, ...args], values: o } = parseArgs({
   allowPositionals: true,
   options: {
     quote: { type: 'string' }, file: { type: 'string' }, reason: { type: 'string' }, since: { type: 'string' }, minutes: { type: 'string' },
-    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, open: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean', short: 'f' }, help: { type: 'boolean', short: 'h' },
+    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, preset: { type: 'string' }, detach: { type: 'boolean' }, open: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean', short: 'f' }, help: { type: 'boolean', short: 'h' },
   },
 });
 
@@ -69,7 +74,10 @@ async function main(): Promise<void> {
     case 'plan': {
       if (args[0] === 'import') {
         const plan: Plan = JSON.parse(readFileSync(need(args[1], 'PLAN.json'), 'utf8'));
+        const isNew = !db.prepare('SELECT 1 FROM flows WHERE id = ?').get(plan.flow);
+        const preset = isNew || o.preset ? choosePreset(c, o.preset) : null;
         importPlan(db, plan, Object.keys(c.repos));
+        if (preset) db.prepare('UPDATE flows SET preset = ? WHERE id = ?').run(preset, plan.flow);
         mkdirSync(flowDir(plan.flow), { recursive: true });
         ops.writeSpecs(plan);
         return printFlow(plan.flow);
@@ -88,6 +96,14 @@ async function main(): Promise<void> {
       const flows = args[0] ? [args[0]] : (db.prepare('SELECT id FROM flows ORDER BY created_at DESC').all() as { id: string }[]).map((f) => f.id);
       if (o.json) return console.log(JSON.stringify(flows.map((f) => ({ flow: f, tasks: tasks(db, f) })), null, 2));
       return flows.forEach(printFlow);
+    }
+    case 'presets': {
+      const here = currentHarness();
+      for (const [name, p] of Object.entries(c.presets)) {
+        const marks = [name === c.defaultPreset && 'default', p.coordinator === here && `made for this harness (${here})`].filter(Boolean).join(', ');
+        console.log(`${name.padEnd(10)} coordinator ${p.coordinator} · implementer ${p.implementer.harness} ${p.implementer.model} · reviewer ${p.reviewer.harness} ${p.reviewer.model}${marks ? `  (${marks})` : ''}`);
+      }
+      return;
     }
     case 'show': {
       const x = t();
@@ -165,7 +181,7 @@ async function main(): Promise<void> {
     }
     case 'cancel': move(db, t(), 'cancelled', need(o.quote, '--quote')); return done(args[0]);
     case 'cleanup': return ops.cleanup(db, c, t());
-    case 'ui': return startUi(db, c, Number(o.port ?? c.port), args[0], o.open);
+    case 'ui': return o.detach ? detachUi(argv.filter((a) => a !== '--detach')) : startUi(db, c, Number(o.port ?? c.port), args[0], o.open);
     default: throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
   }
 
@@ -179,12 +195,31 @@ async function main(): Promise<void> {
   }
 
   function printFlow(flow: string): void {
-    console.log(`\n${styleText('bold', flow)}`);
+    const p = ops.presetOf(db, c, flow);
+    console.log(`\n${styleText('bold', flow)}  preset ${p.name}: implementer ${p.implementer.harness} ${p.implementer.model}, reviewer ${p.reviewer.model}`);
     for (const x of tasks(db, flow)) {
       const flags = [x.ready && 'READY', x.stale && 'STALE CONTRACT', x.sensitive && 'sensitive'].filter(Boolean).join(' ');
       console.log(`  ${x.id.padEnd(14)} ${styleText(color(x), x.status.padEnd(12))} ${x.repo.padEnd(7)} ${`${x.category}/${x.actual_complexity ?? x.complexity}`.padEnd(19)} ${x.title}${x.deps.length ? `  ← ${x.deps.join(', ')}` : ''} ${flags}`);
     }
   }
+}
+
+/** Starts the UI in a process of its own and returns once it says where it is, or why it couldn't start. */
+async function detachUi(args: string[]): Promise<void> {
+  mkdirSync(stateDir(), { recursive: true });
+  const log = join(stateDir(), 'ui.log');
+  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], ...args], { detached: true, stdio: ['ignore', openSync(log, 'w'), openSync(log, 'a')] });
+  let exit: number | null = null;
+  child.on('exit', (code) => { exit = code ?? 1; });
+  child.unref();
+  for (let i = 0; i < 150; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    const out = readFileSync(log, 'utf8');
+    const line = out.match(/^taskflow UI .*$/m)?.[0];
+    if (line) return console.log(line);
+    if (exit !== null) throw new Error(out.trim().replace(/^error: /, '') || `the UI exited with ${exit}`);
+  }
+  throw new Error(`the UI said nothing for 15s; see ${log}`);
 }
 
 main().catch((e) => { console.error(`error: ${(e as Error).message}`); process.exitCode = 1; });

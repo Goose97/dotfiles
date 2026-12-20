@@ -31,6 +31,8 @@ export type Task = {
   tests: string; branch: string | null; worktree: string | null; base_sha: string | null;
   head_sha: string | null; accepted_sha: string | null; reviewed_sha: string | null; merged_sha: string | null;
   contract_version: number | null; round: number; session_id: string | null; block_id: string | null;
+  /** The implementer this task's session belongs to, fixed when it starts. */
+  harness: string | null; model: string | null;
   deps: string[]; ready: boolean; stale: boolean;
 };
 /** One point, optionally with sub-points. */
@@ -52,14 +54,14 @@ export function open(): DatabaseSync {
   db.exec(`
     PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS flows (
-      id TEXT PRIMARY KEY, title TEXT NOT NULL, contract_version INTEGER NOT NULL DEFAULT 0,
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, contract_version INTEGER NOT NULL DEFAULT 0, preset TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
     CREATE TABLE IF NOT EXISTS tasks (
       flow TEXT NOT NULL REFERENCES flows(id), id TEXT NOT NULL, repo TEXT NOT NULL, title TEXT NOT NULL,
       category TEXT NOT NULL, complexity TEXT NOT NULL, actual_complexity TEXT, sensitive INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL, tests TEXT NOT NULL DEFAULT '[]', branch TEXT, worktree TEXT, base_sha TEXT, head_sha TEXT,
       accepted_sha TEXT, reviewed_sha TEXT, merged_sha TEXT, contract_version INTEGER, round INTEGER NOT NULL DEFAULT 0,
-      session_id TEXT, block_id TEXT, PRIMARY KEY (flow, id));
+      session_id TEXT, block_id TEXT, harness TEXT, model TEXT, PRIMARY KEY (flow, id));
     CREATE TABLE IF NOT EXISTS deps (flow TEXT NOT NULL, task TEXT NOT NULL, dep TEXT NOT NULL, PRIMARY KEY (flow, task, dep));
     CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY AUTOINCREMENT, flow TEXT NOT NULL, task TEXT, type TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
@@ -70,6 +72,10 @@ export function open(): DatabaseSync {
       status TEXT NOT NULL DEFAULT 'open', reason TEXT, PRIMARY KEY (flow, task, round, n));
     CREATE TABLE IF NOT EXISTS locks (name TEXT PRIMARY KEY, pid INTEGER NOT NULL);
   `);
+  // Databases from before presets: their flows use the default preset, and their tasks the implementer it names.
+  const has = (table: string, col: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === col);
+  if (!has('flows', 'preset')) db.exec('ALTER TABLE flows ADD COLUMN preset TEXT');
+  for (const col of ['harness', 'model']) if (!has('tasks', col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`);
   return db;
 }
 

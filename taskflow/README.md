@@ -1,27 +1,43 @@
 # taskflow
 
 My agent workflow: a coordinator plans a graph of small tasks, implementers work in their own worktrees
-and Rex tabs, I review, Gemini reviews adversarially, and each task lands as one commit on `feat/<flow>`.
+and Rex tabs, I review, a second model reviews adversarially, and each task lands as one commit on `feat/<flow>`.
 
-Both my guided review (review-map) and the adversarial one run in pi, on `reviewer.model`. For my review, the
+A preset in `config/config.json` says who does what. `peanut taskflow presets` lists them:
+
+| Preset | Coordinator | Implementers | Reviewer |
+|---|---|---|---|
+| `claude` (default) | Claude Code | Claude Code, `opus` | pi, Gemini |
+| `pi` | pi | pi, Gemini | Claude Code, `claude-opus-5-5` |
+
+The coordinator is wherever I start the skill, and a new flow takes the preset made for that harness; `plan import
+--preset NAME` picks another. A task keeps the implementer it started with, so changing a flow's preset only affects
+tasks that haven't started. pi implementers get the repo's `.claude/skills` through `--skill`, since pi doesn't look there.
+
+Both my guided review (review-map) and the adversarial one run on the preset's reviewer. A Claude Code reviewer gets
+review-map from `reviewMapPlugin` with `--plugin-dir`, since it isn't installed there, and reviews adversarially with
+`claude -p` limited to Read, Grep and Glob. For my review, the
 implementer's tab gets nvim with `:PrReview` on the left. `peanut taskflow review-map` in that tab
 adds review-map when I want it, in a minimized floating pane (cmd+b).
 Accepting a task closes that tab; its worktree goes once the commit lands, because the adversarial review and
 rebase still need it.
 
-Start Claude Code on Fable and run `/taskflow`, then describe the feature. `peanut taskflow help` lists every command
-The coordinator starts the web UI (http://127.0.0.1:4747) and opens it. `peanut taskflow ui` does it by hand.
+Start Claude Code on Fable and run `/taskflow`, or start pi and run `/skill:taskflow`, then describe the feature. `peanut taskflow help` lists every command
+The coordinator starts the web UI (http://127.0.0.1:4747) and opens it. `peanut taskflow ui` does it by hand. pi has no
+background commands, so `pi/taskflow.ts` (an extension `install.sh` links into `~/.pi/agent/extensions`) adds a
+`taskflow_background` tool: it runs `peanut taskflow …` and wakes the coordinator with the output when it exits, so I can
+talk to it while it waits. The tool only switches on once the taskflow skill loads. The UI starts with `--detach` there.
 
 | Where | What |
 |---|---|
-| `skill/` | Coordinator, implementer and reviewer instructions. `install.sh` links it into `~/.claude/skills/taskflow` |
+| `skill/` | Coordinator, implementer and reviewer instructions. `install.sh` links it into `~/.claude/skills` and `~/.agents/skills` (pi) |
 | `src/` | The command and web UI, run by `bin/peanut` |
 | `config/matrix.json` | Category × complexity → what my review consists of |
-| `config/config.json` | Models, repos, worktree setup, checks |
+| `config/config.json` | Presets (harness and model per role), repos, worktree setup, checks |
 | `~/.local/state/taskflow` | SQLite state, plus specs, reports, packets and reviews as files |
 | `~/workspace/pancake-work/.worktrees` | One worktree per task. `feat/<flow>` has none: check it out in the repo itself when you want to run it |
 
-Needs Node 24+, Rex, Claude Code and pi. No npm dependencies. `npm test` runs the whole flow against
+Needs Node 24+, Rex and pi, plus Claude Code for the `claude` preset. No npm dependencies. `npm test` runs the whole flow against
 throwaway git repos, with stand-ins for Rex and pi.
 
 - API tests share one database, so they run one at a time, behind the `api-test` lock. Tests I run by hand don't take it.

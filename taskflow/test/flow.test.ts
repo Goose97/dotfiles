@@ -22,6 +22,7 @@ function setup() {
 exit 0\n`);
   script('mise', `echo '{"FROM_MISE":"yes"}'\n`);
   script('pi', `ls -a > ${root}/pi-saw.txt; cat ${root}/review.json\n`);
+  script('claude', `echo "$@" > ${root}/claude-args.txt; cat > ${root}/claude-stdin.txt; ls -a > ${root}/claude-saw.txt; cat ${root}/review.json\n`);
   const sh = (cwd: string, cmd: string, env = process.env) => {
     const r = spawnSync('bash', ['-c', cmd], { cwd, env, encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
@@ -32,16 +33,23 @@ exit 0\n`);
     sh(join(root, repo), 'git init -q -b main && git config user.email t@example.com && git config user.name T && printf ".env\\nsdk/\\nopenapi.yaml\\n" > .gitignore && echo v0 > contract && echo base > file && echo SECRET > .env && git add . && git commit -qm init');
   }
   const config = {
-    worktreeRoot: join(root, 'wt'), implementerModel: 'opus', reviewer: { model: 'm', timeoutMinutes: 1 }, maxReviewRounds: 2, port: 0,
+    worktreeRoot: join(root, 'wt'), reviewer: { timeoutMinutes: 1 }, maxReviewRounds: 2, port: 0, defaultPreset: 'claude',
+    presets: {
+      claude: { coordinator: 'claude', implementer: { harness: 'claude', model: 'opus' }, reviewer: { harness: 'pi', model: 'm' } },
+      pi: { coordinator: 'pi', implementer: { harness: 'pi', model: 'pm' }, reviewer: { harness: 'claude', model: 'cm' } },
+    },
+    reviewMapPlugin: '/plugins/review-map',
     repos: {
       api: { path: join(root, 'api'), base: 'main', link: ['.env'], gate: ['[ "$FROM_MISE" = yes ]', '! grep -q BAD file'], testLock: 'db', contract: { command: 'cp contract openapi.yaml', files: { 'index.yaml': 'openapi.yaml' } } },
       client: { path: join(root, 'client'), base: 'main', link: ['.env'], applyContract: 'mkdir -p sdk && curl -s -k https://localhost:6001/api/v2/openapi/index.yaml -o sdk/spec' },
     },
   };
   writeFileSync(join(root, 'config.json'), JSON.stringify(config));
-  const env = { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.json'), TASKFLOW_STATE: join(root, 'state'), REX_SESSION: 's' };
-  const cli = (args: string[], input = '') => spawnSync(CLI, ['taskflow', ...args], { env, input, encoding: 'utf8' });
-  const ok = (args: string[], input?: string) => { const r = cli(args, input); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`); return r.stdout; };
+  // Whatever harness runs the tests must not pick the preset.
+  const { CLAUDECODE: _c, PI_CODING_AGENT: _p, ...outer } = process.env;
+  const env: NodeJS.ProcessEnv = { ...outer, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.json'), TASKFLOW_STATE: join(root, 'state'), REX_SESSION: 's' };
+  const cli = (args: string[], input = '', extra: NodeJS.ProcessEnv = {}) => spawnSync(CLI, ['taskflow', ...args], { env: { ...env, ...extra }, input, encoding: 'utf8' });
+  const ok = (args: string[], input?: string, extra?: NodeJS.ProcessEnv) => { const r = cli(args, input, extra); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`); return r.stdout; };
   const fails = (args: string[], why: RegExp, input?: string) => { const r = cli(args, input); assert.notEqual(r.status, 0, args.join(' ')); assert.match(r.stderr, why); };
   const status = (id: string) => JSON.parse(ok(['show', `f/${id}`]));
   const plan = (tasks: object[]) => {
@@ -211,6 +219,64 @@ test('review gates hold', () => {
   f.fails(['submit', 'f/A1', '--complexity', 'low', '--behavior-unchanged', 'x', '--file', '-'], /needs human review/, 's');
   assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /Changed since you accepted[\s\S]*Review it in the tab "A1 T"/);
   assert.match(changed(), /-good\n\+best/);
+});
+
+test('presets pick the implementer and reviewer, and a started task keeps its harness', () => {
+  const f = setup();
+  const rex = () => readFileSync(join(f.root, 'rex.log'), 'utf8');
+  const lastTab = () => rex().split('\n').filter((l) => l.startsWith('window new')).at(-1)!;
+  f.sh(join(f.root, 'api'), 'mkdir -p .claude/skills/s && echo s > .claude/skills/s/SKILL.md && git add . && git commit -qm skills');
+  f.fails([...f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '--preset', 'nope'], /unknown preset "nope" \(claude, pi\)/);
+
+  // Run from pi, a new flow takes the preset made for pi.
+  assert.match(f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), undefined, { PI_CODING_AGENT: 'true' }), /preset pi: implementer pi pm, reviewer cm/);
+  assert.match(f.ok(['presets'], undefined, { PI_CODING_AGENT: 'true' }), /^pi .*made for this harness \(pi\)/m);
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1']);
+  const sid = f.status('A1').session_id;
+  assert.equal(lastTab(), `window new -s s A1 T -c ${f.wt('api', 'A1')} --focus=false --json -- pi --model pm --name tf-f-A1 --session-id ${sid} --no-approve --skill .claude/skills -- Implement task f/A1. Run \`peanut taskflow brief f/A1\` for your instructions and the spec, then start.`);
+  assert.deepEqual([f.status('A1').harness, f.status('A1').model], ['pi', 'pm']);
+
+  // Switching the flow to Claude Code applies to tasks that haven't started; A1 resumes its pi session.
+  assert.match(f.ok([...f.plan([{ id: 'A2', repo: 'api', category: 'logic' }]), '--preset', 'claude']), /preset claude/);
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  writeFileSync(join(f.root, 'closed-block:aa-11'), '');
+  f.ok(['resume', 'f/A1']);
+  assert.match(lastTab(), new RegExp(` -- pi --model pm --name tf-f-A1 --session-id ${sid} --no-approve --skill .claude/skills -- Your tab was closed`));
+  f.ok(['start', 'f/A2']);
+  assert.match(lastTab(), / -- claude --model opus --name tf-f-A2 --session-id [0-9a-f-]+ -- Implement task f\/A2/);
+
+  // The reviewer comes from the flow's current preset.
+  f.work('api', 'A1', 'echo one > a');
+  f.ok(['gate', 'f/A1']);
+  f.ok(['review-map', 'f/A1', '--force']);
+  assert.match(rex(), /"command":\[.*"pi","--no-approve","--model","m",/);
+});
+
+test('a Claude Code reviewer runs review-map and the AI review', () => {
+  const f = setup();
+  f.ok([...f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '--preset', 'pi']);
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1']);
+  f.work('api', 'A1', 'echo one > a');
+  f.ok(['gate', 'f/A1']);
+  f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's');
+  f.ok(['review-map', 'f/A1']);
+  const layer = [...readFileSync(join(f.root, 'rex.log'), 'utf8').matchAll(/session.new_layer (.*)/g)].map((m) => JSON.parse(m[1])).at(-1);
+  const command = layer.layout.block.options.command.slice(3);
+  assert.deepEqual(command.slice(0, 8), ['claude', '--model', 'cm', '--name', 'review-f-A1', '--plugin-dir', '/plugins/review-map', '--']);
+  assert.match(command[8], /^\/review-map:review-map --local --base [0-9a-f]{40}\./);
+
+  f.ok(['accept', 'f/A1', '--quote', 'ok']);
+  f.review([FINDING]);
+  assert.match(f.ok(['ai-review', 'f/A1']), /#1 \[high\] file:1 s/);
+  assert.equal(readFileSync(join(f.root, 'claude-args.txt'), 'utf8').trim(),
+    '-p --model cm --no-session-persistence --strict-mcp-config --disable-slash-commands --tools Read,Grep,Glob');
+  const stdin = readFileSync(join(f.root, 'claude-stdin.txt'), 'utf8');
+  assert.match(stdin, /<file path=".taskflow-review\/change.diff">\n[\s\S]*\+one[\s\S]*You are reviewing a change/);
+  const saw = readFileSync(join(f.root, 'claude-saw.txt'), 'utf8');
+  assert.ok(saw.includes('.taskflow-review') && !/^\.env$/m.test(saw));
+  assert.equal(existsSync(join(f.root, 'pi-saw.txt')), false);
 });
 
 test('bad plans are refused', () => {

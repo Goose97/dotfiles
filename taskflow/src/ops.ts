@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
-import { type Config, flowDir, ROOT, taskDir } from './config.ts';
+import { type Config, flowDir, type Harness, type Preset, ROOT, taskDir } from './config.ts';
 import { type Level, reviewFor } from './matrix.ts';
 import { git, logged, run, tryGit } from './sh.ts';
 import { event, type Finding, type Item, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
@@ -23,6 +23,15 @@ const list = (items: Item[] | undefined) =>
   (items ?? []).map((i) => (typeof i === 'string' ? `- ${i}` : [`- ${i.text}`, ...i.items.map((s) => `  - ${s}`)].join('\n'))).join('\n');
 
 // ---------- plan ----------
+
+/** The flow's preset. Flows from before presets use the default one. */
+export function presetOf(db: DatabaseSync, c: Config, flow: string): Preset & { name: string } {
+  const row = db.prepare('SELECT preset FROM flows WHERE id = ?').get(flow) as { preset: string | null } | undefined;
+  if (!row) throw new Error(`no flow "${flow}"`);
+  const name = row.preset ?? c.defaultPreset;
+  if (!c.presets[name]) throw new Error(`${flow} uses the preset "${name}", which config.json no longer has; pick another with plan import --preset`);
+  return { name, ...c.presets[name] };
+}
 
 export function writeSpecs(plan: Plan): void {
   for (const t of plan.tasks) {
@@ -209,15 +218,30 @@ export function feedback(t: Task): string {
 
 const tabName = (t: Task) => `${t.id} ${t.title}`.slice(0, 40);
 
-/** Opens the implementer's tab, or reopens it with its conversation intact. With a null message it just waits there. */
+/** The command line that starts or resumes an implementer. */
+function implementerArgv(t: Task, harness: Harness, model: string, session: string, prompt: string | null): string[] {
+  const name = `tf-${t.flow}-${t.id}`;
+  const message = prompt === null ? [] : ['--', prompt];
+  if (harness === 'claude') return ['claude', '--model', model, '--name', name, ...(t.session_id ? ['--resume', session] : ['--session-id', session]), ...message];
+  // --session-id both creates and resumes. --no-approve skips the trust prompt a new worktree would get for project
+  // files; pi doesn't look in .claude/skills, so the repo's skills are passed by hand.
+  const skills = ['.claude/skills', '.agents/skills'].filter((d) => existsSync(join(t.worktree!, d))).flatMap((d) => ['--skill', d]);
+  return ['pi', '--model', model, '--name', name, '--session-id', session, '--no-approve', ...skills, ...message];
+}
+
+/**
+ * Opens the implementer's tab, or reopens it with its conversation intact. With a null message it just waits there.
+ * A task keeps the harness and model it started with, even if the flow's preset changes later.
+ */
 export function launch(db: DatabaseSync, c: Config, t: Task, message?: string | null): void {
+  const { implementer } = presetOf(db, c, t.flow);
+  const harness = (t.harness ?? implementer.harness) as Harness;
+  const model = t.model ?? (harness === implementer.harness ? implementer.model : null);
+  if (!model) throw new Error(`${ref(t)} runs in ${harness}, but has no model recorded`);
   const session = t.session_id ?? randomUUID();
   const prompt = message !== undefined ? message : `Implement task ${ref(t)}. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, then start.`;
-  const block = openTab(tabName(t), t.worktree!, [
-    'claude', '--model', c.implementerModel, '--name', `tf-${t.flow}-${t.id}`,
-    ...(t.session_id ? ['--resume', session] : ['--session-id', session]), ...(prompt === null ? [] : ['--', prompt]),
-  ]);
-  db.prepare('UPDATE tasks SET session_id = ?, block_id = ? WHERE flow = ? AND id = ?').run(session, block, t.flow, t.id);
+  const block = openTab(tabName(t), t.worktree!, implementerArgv(t, harness, model, session, prompt));
+  db.prepare('UPDATE tasks SET session_id = ?, block_id = ?, harness = ?, model = ? WHERE flow = ? AND id = ?').run(session, block, harness, model, t.flow, t.id);
   event(db, t.flow, t.id, 'tab_opened', block);
 }
 
@@ -375,10 +399,16 @@ export function openMap(db: DatabaseSync, c: Config, t: Task, force = false): st
     t = task(db, ref(t));
   }
   const { window, call } = implementerTab(t);
-  const prompt = `/skill:review-map --local --base ${unreviewedFrom(t)}. The intent is stated in the spec that \`${CLI} spec ${ref(t)}\` prints. Don't change any files in this repository.`;
-  // --no-approve ignores the repo's own pi files, so pi doesn't ask to trust a new directory for every task.
+  const { reviewer } = presetOf(db, c, t.flow);
+  const request = `--local --base ${unreviewedFrom(t)}. The intent is stated in the spec that \`${CLI} spec ${ref(t)}\` prints. Don't change any files in this repository.`;
+  const name = `review-${t.flow}-${t.id}`;
+  const command = reviewer.harness === 'claude'
+    // Claude Code gets the plugin for this session only; its skill is then named after the plugin.
+    ? ['claude', '--model', reviewer.model, '--name', name, '--plugin-dir', c.reviewMapPlugin!, '--', `/review-map:review-map ${request}`]
+    // --no-approve ignores the repo's own pi files, so pi doesn't ask to trust a new directory for every task.
+    : ['pi', '--no-approve', '--model', reviewer.model, '--name', name, '--', `/skill:review-map ${request}`];
   const out = JSON.parse(call('session.new_layer', { window_id: window, bounds: [0.08, 0.06, 0.84, 0.88], focus: false,
-    layout: pane(t, 'review', 'pi', '--no-approve', '--model', c.reviewer.model, '--name', `review-${t.flow}-${t.id}`, '--', prompt) }));
+    layout: pane(t, 'review', ...command) }));
   event(db, t.flow, t.id, 'review_opened', out.block_ids[0]);
   call('session.set_layer_state', { layer_id: out.layer_id, state: 'minimized' });
   return `${ref(t)}: review-map is starting; cmd+b in the tab "${tabName(t)}" shows and hides it`;
@@ -466,9 +496,15 @@ export async function aiReview(db: DatabaseSync, c: Config, t: Task): Promise<Fi
     copyFileSync(join(dir, 'spec.md'), join(input, 'spec.md'));
     writeFileSync(join(input, 'decisions.md'), read(join(dir, 'decisions.md')) || 'None.\n');
     writeFileSync(join(input, 'change.diff'), run('git', ['diff', '--no-color', '--no-ext-diff', `${t.base_sha}..${t.head_sha}`], t.worktree!));
-    const r = spawnSync('pi', ['-p', '--no-session', '--no-skills', '--no-mcp', '--no-approve', '--model', c.reviewer.model, '--tools', 'read,grep,find,ls',
-      '@.taskflow-review/spec.md', '@.taskflow-review/decisions.md', '@.taskflow-review/change.diff', read(join(REFS, 'reviewer.md'))],
-      { cwd: tree, encoding: 'utf8', timeout: c.reviewer.timeoutMinutes * 60_000, maxBuffer: 64 * 1024 * 1024 });
+    const { reviewer } = presetOf(db, c, t.flow);
+    const files = ['spec.md', 'decisions.md', 'change.diff'].map((f) => `.taskflow-review/${f}`);
+    const instructions = read(join(REFS, 'reviewer.md'));
+    // Read-only tools, no skills, MCP servers or saved session, in both harnesses.
+    const [cmd, args, stdin] = reviewer.harness === 'claude'
+      ? ['claude', ['-p', '--model', reviewer.model, '--no-session-persistence', '--strict-mcp-config', '--disable-slash-commands', '--tools', 'Read,Grep,Glob'],
+        `${files.map((f) => `<file path="${f}">\n${read(join(tree, f))}\n</file>`).join('\n\n')}\n\n${instructions}`] as const
+      : ['pi', ['-p', '--no-session', '--no-skills', '--no-mcp', '--no-approve', '--model', reviewer.model, '--tools', 'read,grep,find,ls', ...files.map((f) => `@${f}`), instructions], undefined] as const;
+    const r = spawnSync(cmd, [...args], { cwd: tree, input: stdin, encoding: 'utf8', timeout: c.reviewer.timeoutMinutes * 60_000, maxBuffer: 64 * 1024 * 1024 });
     writeFileSync(join(dir, `review-${round}.txt`), `${r.stdout ?? ''}\n${r.stderr ?? ''}`);
     if (r.error || r.status !== 0) throw new Error(`the reviewer failed: ${r.error?.message ?? r.stderr.trim().slice(-500)}`);
     const findings = parseReview(r.stdout);

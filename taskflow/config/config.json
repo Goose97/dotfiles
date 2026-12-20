@@ -1,7 +1,20 @@
 {
   "worktreeRoot": "~/workspace/pancake-work/.worktrees",
-  "implementerModel": "opus",
-  "reviewer": { "model": "antigravity/gemini-4-neon", "timeoutMinutes": 20 },
+  "defaultPreset": "claude",
+  "presets": {
+    "claude": {
+      "coordinator": "claude",
+      "implementer": { "harness": "claude", "model": "opus" },
+      "reviewer": { "harness": "pi", "model": "antigravity/gemini-4-neon" }
+    },
+    "pi": {
+      "coordinator": "pi",
+      "implementer": { "harness": "pi", "model": "antigravity/gemini-4-neon" },
+      "reviewer": { "harness": "claude", "model": "claude-opus-5-5" }
+    }
+  },
+  "reviewer": { "timeoutMinutes": 20 },
+  "reviewMapPlugin": "~/workspace/pancake-work/pancake-work-skills/plugins/review-map",
   "maxReviewRounds": 2,
   "port": 4747,
   "repos": {
@@ -26,6 +39,17 @@
       "setup": ["mise trust -q mise.toml", "mkdir -p build/ios/SourcePackages build/macos/SourcePackages", "mise exec -- flutter pub get"],
       "gate": ["files=$(git diff --name-only --diff-filter=ACMR \"$TASKFLOW_BASE\" -- '*.dart'); [ -z \"$files\" ] || echo \"$files\" | tr '\\n' '\\0' | xargs -0 mise exec -- dart format --output=none --set-exit-if-changed"],
       "applyContract": "mise exec -- bash scripts/run_openapi_generator.sh --source local"
+    },
+    "peanut": {
+      "path": "~/workspace/personal/peanut",
+      "base": "main",
+      "setup": [
+        "[ ! -f mise.toml ] || mise trust -q mise.toml",
+        "[ ! -f pubspec.yaml ] || mise exec flutter@3.47.8 -- flutter pub get"
+      ],
+      "gate": [
+        "files=$(git diff --name-only --diff-filter=ACMR \"$TASKFLOW_BASE\" -- '*.dart'); [ -z \"$files\" ] || echo \"$files\" | tr '\\n' '\\0' | xargs -0 mise exec flutter@3.47.8 -- dart format --output=none --set-exit-if-changed"
+      ]
     }
   }
 }
