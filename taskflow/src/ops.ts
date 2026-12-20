@@ -241,7 +241,8 @@ export function launch(db: DatabaseSync, c: Config, t: Task, message?: string | 
   const session = t.session_id ?? randomUUID();
   const prompt = message !== undefined ? message : `Implement task ${ref(t)}. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, then start.`;
   const block = openTab(tabName(t), t.worktree!, implementerArgv(t, harness, model, session, prompt));
-  db.prepare('UPDATE tasks SET session_id = ?, block_id = ?, harness = ?, model = ? WHERE flow = ? AND id = ?').run(session, block, harness, model, t.flow, t.id);
+  const window = JSON.parse(run('rex', ['block', 'inspect', block, '--json'])).block.window_id as string;
+  db.prepare('UPDATE tasks SET session_id = ?, block_id = ?, window_id = ?, harness = ?, model = ? WHERE flow = ? AND id = ?').run(session, block, window, harness, model, t.flow, t.id);
   event(db, t.flow, t.id, 'tab_opened', block);
 }
 
@@ -432,12 +433,19 @@ function closeReview(db: DatabaseSync, t: Task): void {
   reviewBlocks(db, t, 'review_editor_opened').forEach(closeBlock);
 }
 
-/** Closes the implementer's tab, with the review panes in it. The session ID stays, so `tell` can reopen the implementer's conversation. */
+/**
+ * Closes the implementer's tab, with the review panes in it. The whole window goes: the implementer's own pane may
+ * have exited already, and a shell the human split off there would otherwise keep the tab open. The session ID stays,
+ * so `tell` can reopen the implementer's conversation.
+ */
 function closeTabs(db: DatabaseSync, t: Task): void {
   closeReview(db, t);
+  // Tasks started before window_id was kept: the implementer's pane still knows its window, if it is open.
+  const window = t.window_id ?? (tabAlive(t.block_id) ? JSON.parse(run('rex', ['block', 'inspect', t.block_id!, '--json'])).block.window_id as string : null);
+  if (window && spawnSync('rex', ['window', 'inspect', window, '--json']).status === 0) run('rex', ['window', 'close', window]);
   closeBlock(t.block_id);
   // Forgotten, so that `wait` doesn't report a tab we closed ourselves while it is being reopened.
-  db.prepare('UPDATE tasks SET block_id = NULL WHERE flow = ? AND id = ?').run(t.flow, t.id);
+  db.prepare('UPDATE tasks SET block_id = NULL, window_id = NULL WHERE flow = ? AND id = ?').run(t.flow, t.id);
 }
 
 /** Trouble with panes or worktrees must not make a step that already happened look like it failed. */
@@ -599,8 +607,9 @@ export function message(db: DatabaseSync, c: Config, t: Task, text: string): voi
 
 export function cleanup(db: DatabaseSync, c: Config, t: Task): void {
   if (!['integrated', 'cancelled'].includes(t.status)) throw new Error(`${ref(t)} is ${t.status}`);
-  if (t.worktree && existsSync(t.worktree)) git(c.repos[t.repo].path, 'worktree', 'remove', t.worktree);
+  // Tabs first: a shell left in a removed worktree fails at every prompt.
   closeTabs(db, t);
+  if (t.worktree && existsSync(t.worktree)) git(c.repos[t.repo].path, 'worktree', 'remove', t.worktree);
   // An integrated task's work is on the feature branch, as one commit. A cancelled task's is nowhere else.
   const gone = t.status === 'integrated' && !!t.branch && tryGit(c.repos[t.repo].path, 'branch', '-D', t.branch) !== undefined;
   event(db, t.flow, t.id, 'cleaned_up', `branch ${t.branch} ${gone ? 'deleted' : 'kept'}`);

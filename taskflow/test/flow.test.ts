@@ -14,8 +14,10 @@ function setup() {
   const bin = join(root, 'bin');
   mkdirSync(bin);
   const script = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/bash\n${body}`); chmodSync(join(bin, name), 0o755); };
-  script('rex', `echo "$@" >> ${root}/rex.log\n[ "$1 $2" = "window new" ] && rm -f ${root}/closed-block:aa-11 && echo '{"block_ids":["block:aa-11"]}'
+  script('rex', `echo "$@" >> ${root}/rex.log\n[ "$1 $2" = "window new" ] && rm -f ${root}/closed-block:aa-11 ${root}/closed-w && echo '{"block_ids":["block:aa-11"]}'
 [ "$1 $2" = "block close" ] && touch ${root}/closed-$3
+[ "$1 $2" = "window close" ] && touch ${root}/closed-$3
+[ "$1 $2" = "window inspect" ] && { [ -e ${root}/closed-$3 ] && exit 1; echo '{}'; }
 [ "$1 $2" = "block inspect" ] && { [ -e ${root}/closed-$3 ] && exit 1; echo '{"session_id":"s","block":{"window_id":"w"}}'; }
 [ "$5" = session.new_split ] && rm -f ${root}/closed-block:bb-22 && echo '{"block_ids":["block:bb-22"]}'
 [ "$5" = session.new_layer ] && rm -f ${root}/closed-block:cc-33 && echo '{"block_ids":["block:cc-33"],"layer_id":"l"}'
@@ -191,7 +193,7 @@ test('review gates hold', () => {
   f.ok(['review', 'f/A1']);
   assert.equal(opened('new_split').length + opened('new_layer').length, 3);
   f.ok(['accept', 'f/A1', '--quote', 'ok']);
-  assert.match(rex(), /block close block:cc-33\n[\s\S]*block close block:bb-22\n[\s\S]*block close block:aa-11\n/);
+  assert.match(rex(), /block close block:cc-33\n[\s\S]*block close block:bb-22\n[\s\S]*window close w\n/);
   assert.equal(f.status('A1').block_id, null);
   assert.ok(existsSync(f.wt('api', 'A1')));
 

@@ -31,6 +31,8 @@ export type Task = {
   tests: string; branch: string | null; worktree: string | null; base_sha: string | null;
   head_sha: string | null; accepted_sha: string | null; reviewed_sha: string | null; merged_sha: string | null;
   contract_version: number | null; round: number; session_id: string | null; block_id: string | null;
+  /** The implementer's tab. Closing it also closes panes the human opened there, which closing block_id would leave. */
+  window_id: string | null;
   /** The implementer this task's session belongs to, fixed when it starts. */
   harness: string | null; model: string | null;
   deps: string[]; ready: boolean; stale: boolean;
@@ -75,7 +77,7 @@ export function open(): DatabaseSync {
   // Databases from before presets: their flows use the default preset, and their tasks the implementer it names.
   const has = (table: string, col: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === col);
   if (!has('flows', 'preset')) db.exec('ALTER TABLE flows ADD COLUMN preset TEXT');
-  for (const col of ['harness', 'model']) if (!has('tasks', col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`);
+  for (const col of ['harness', 'model', 'window_id']) if (!has('tasks', col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`);
   return db;
 }
 
