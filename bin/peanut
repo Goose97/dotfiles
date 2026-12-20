@@ -32,7 +32,8 @@
 #   -n: dry run   -y: no confirmation (one prompt for both)
 #
 # When a run fails, the watch pane offers:
-#   f  fix with Claude: worktree client/release-<run> from the failed commit, claude split on the right
+#   f  fix with Claude: worktree client/release-<run> from the failed commit, claude in a floating
+#      pane named release-fix (cmd+b in Rex hides / shows it)
 #      (when that claude pane is still open, it is told about the new failure instead)
 #   b  build the fix: push agent/release-<run>, trigger the same workflow on it, keep watching
 #   r  rerun only the failed jobs     o  open the run in the browser     q  quit
@@ -315,7 +316,7 @@ cmd_rm() {
   fi
   if [ "$mode" = tab ]; then
     window_alive "$win" && rex window close "$win" >/dev/null || true
-  else # pane mode: the editor pane is the user's own; close only the claude pane
+  else # pane / float mode: the editor pane is the user's own; close only the claude pane
     block_alive "$agent" && rex block close "$agent" >/dev/null || true
   fi
   if [ $force = 1 ]; then git -C "$main" worktree remove --force "$wt"; else git -C "$main" worktree remove "$wt"; fi
@@ -338,6 +339,8 @@ PEANUT_RELEASE_BRANCH=${PEANUT_RELEASE_BRANCH:-develop}
 PEANUT_STATE=${PEANUT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/peanut}
 # Commit of the desktop release before peanut started tracking it.
 PEANUT_DESKTOP_SINCE=${PEANUT_DESKTOP_SINCE:-b345175f298d6ede024e94f12a89ef17ec89699e}
+# Floating "release-fix" pane (claude fixing a failed run), [x, y, w, h] as fractions of the tab.
+PEANUT_FIX_BOUNDS=${PEANUT_FIX_BOUNDS:-[0.08,0.06,0.84,0.88]}
 
 client_dir() { repo_dir client; }
 quiet_fetch() { git -C "$1" -c gc.auto=0 -c maintenance.auto=false fetch -q origin "${@:2}"; }
@@ -470,7 +473,37 @@ cmd_release() {
   cmd_release_watch "${ids[0]}"
 }
 
-# fix_with_claude <run-id> <fix-task>: worktree + claude pane next to this one, or brief the live claude
+# float_agent <wt> <claude args...> -> block id of a claude in a floating pane named `release-fix`
+# over this tab (cmd+b in Rex hides / shows it)
+float_agent() {
+  local wt=$1; shift
+  local repo task me sess win out
+  repo=$(basename "$(dirname "$wt")"); task=$(basename "$wt")
+  me=$(rex whoami --json); sess=$(jq -r .session_id <<<"$me"); win=$(jq -r .window_id <<<"$me")
+  out=$(rex api call -s "$sess" session.new_layer "$(jq -nc --arg w "$win" --arg cwd "$wt" \
+    --argjson bounds "$PEANUT_FIX_BOUNDS" --arg task "$repo/$task" --arg name "$(dir_alias "$repo"):$task" \
+    --arg run 'claude "$@"; exec "${SHELL:-/bin/zsh}" -l' \
+    --argjson args "$(printf '%s\0' "$@" | jq -Rs 'split("\u0000")[:-1]')" \
+    '{window_id: $w, bounds: $bounds, focus: true,
+      layout: {block: {flavor: "com.superlogical.terminal.shell", label: "release-fix",
+                       options: {command: (["env", "PEANUT_TASK=\($task)", "sh", "-c", $run, "peanut-agent", "-n", $name] + $args),
+                                 cwd: $cwd, interactive: true}}}}')") || return 1
+  jq -r '.block_ids[0]' <<<"$out"
+}
+
+# show_float <block>: bring the floating pane holding <block> back up (un-minimize, focus)
+show_float() {
+  local sess layer; sess=$(rex whoami --json | jq -r .session_id)
+  layer=$(rex api call -s "$sess" session.view | jq -r --arg b "$1" \
+    '[.. | objects | select(.kind? == "floating" and any(.blocks[]?; .block_id == $b))][0].layer_id // empty')
+  if [ -n "$layer" ]; then
+    rex api call -s "$sess" session.set_layer_state "$(jq -nc --arg l "$layer" '{layer_id: $l, state: "normal", focus: true}')" >/dev/null 2>&1 || true
+  else
+    rex focus "$1" >/dev/null 2>&1 || true
+  fi
+}
+
+# fix_with_claude <run-id> <fix-task>: worktree + claude in a floating pane over this tab, or brief the live claude
 fix_with_claude() {
   local id=$1 task=$2 url="https://github.com/$PEANUT_RELEASE_REPO/actions/runs/$1"
   local main wt st agent rs kind target sha msg
@@ -480,7 +513,7 @@ fix_with_claude() {
   agent=$(st_get "$st" agent)
   if [ -d "$wt" ] && block_alive "$agent"; then
     rex send -b "$agent" "The build failed again. $msg" && rex send-key -b "$agent" enter >/dev/null
-    rex focus "$agent" >/dev/null 2>&1 || true
+    show_float "$agent"
     say "told claude in $task about run $id"; return
   fi
   if [ ! -d "$wt" ]; then
@@ -493,8 +526,9 @@ fix_with_claude() {
   fi
   local branch base; branch=$(st_get "$st" branch); base=$(st_get "$st" base)
   [ -n "${REX_BLOCK:-}" ] || die "not in Rex: start claude yourself in $wt"
-  agent=$(split_agent "$REX_BLOCK" "$wt" true --append-system-prompt "$(agent_prompt "$wt" "$branch" "$base" "$main")" "$msg")
-  st_set "$st" mode pane; st_set "$st" editor "$REX_BLOCK"; st_set "$st" agent "$agent"
+  agent=$(float_agent "$wt" --append-system-prompt "$(agent_prompt "$wt" "$branch" "$base" "$main")" "$msg") \
+    || die "could not open the release-fix pane"
+  st_set "$st" mode float; st_set "$st" editor "$REX_BLOCK"; st_set "$st" agent "$agent"
   say "claude is on it in $wt ($branch)"
 }
 

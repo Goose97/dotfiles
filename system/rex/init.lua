@@ -136,13 +136,14 @@ rex.action{
 }
 
 -- Show or hide a floating pane: this tab's "review" pane (pi's review-map, from
--- `peanut review`) if it has one, else this tab's "flutter" and "elixir" panes.
+-- `peanut review`) if it has one, else its "release-fix" pane (claude fixing a failed
+-- build, from `peanut release`), else this tab's "flutter" and "elixir" panes.
 rex.action{
   name  = "toggle_float",
-  title = "Toggle Review / Flutter / Elixir Pane",
+  title = "Toggle Review / Release Fix / Flutter / Elixir Pane",
   run   = function()
     local view = rex.session.view{}
-    local layer = find_floating(view, "review", true)
+    local layer = find_floating(view, "review", true) or find_floating(view, "release-fix", true)
     if not layer then
       local flutter = find_floating(view, "flutter", true)
       local elixir = find_floating(view, "elixir", true)
@@ -226,7 +227,7 @@ rex.action{
 rex.bind("cmd+p", "client.palette.toggle")
 rex.unbind("shift+cmd+p")
 
--- Show or hide this tab's review pane, or else the floating flutter / elixir panes
+-- Show or hide this tab's review / release-fix pane, or else the floating flutter / elixir panes
 rex.bind("cmd+b", "toggle_float")
 
 -- Show or hide the sidebar
