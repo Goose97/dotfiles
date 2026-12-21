@@ -36,6 +36,8 @@ Review      gate REF [--no-check]            run the checks; when they pass, che
             accept REF --quote TEXT          the human accepted it; closes its tab
             changes REF --file F|-           send it back
             takeover REF                     the human works in the tab
+            drop REF --quote TEXT            the human wants the work since they accepted it thrown away: back to
+                                             the accepted commit, and to triage if the AI review already read it
             ai-review REF                    adversarial review by the other model
             triage REF N confirmed|rejected|escalated --reason TEXT
             approve REF                      every finding is dealt with
@@ -167,6 +169,7 @@ async function main(): Promise<void> {
     case 'accept': ops.accept(db, t(), need(o.quote, '--quote')); return done(args[0]);
     case 'changes': ops.changes(db, c, t(), body()); return done(args[0]);
     case 'takeover': ops.takeover(db, t()); return done(args[0]);
+    case 'drop': return console.log(ops.drop(db, t(), need(o.quote, '--quote')));
     case 'ai-review': {
       const found = await ops.aiReview(db, c, t());
       found.forEach((f, i) => console.log(`#${i + 1} [${f.severity}] ${f.file}${f.line ? `:${f.line}` : ''} ${f.summary}\n   ${f.scenario}`));

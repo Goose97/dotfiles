@@ -379,3 +379,36 @@ test('check reads the work for the coordinator, then only what changed, then the
   assert.match(shown, /checked [0-9a-f]{10} accepted [0-9a-f]{10}/);
   assert.match(shown, /#2 open \[high\] file:1 t/);
 });
+
+test('drop goes back to the accepted commit and its triage, with no implementer round', () => {
+  const f = setup();
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]));
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1']);
+  f.work('api', 'A1', 'echo one > a');
+  f.ok(['gate', 'f/A1', '--no-check']);
+  f.fails(['drop', 'f/A1', '--quote', 'x'], /never accepted/);
+  f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's');
+  f.ok(['accept', 'f/A1', '--quote', 'ok']);
+  const accepted = f.status('A1').accepted_sha;
+  f.review([FINDING, { ...FINDING, summary: 'retry' }]);
+  f.ok(['ai-review', 'f/A1']);
+  f.ok(['triage', 'f/A1', '1', 'confirmed', '--reason', 'real']);
+  f.ok(['triage', 'f/A1', '2', 'rejected', '--reason', 'decided']);
+  f.ok(['changes', 'f/A1', '--file', '-'], 'fix #1');
+  f.work('api', 'A1', 'echo two > a');
+  f.sh(f.wt('api', 'A1'), 'echo wip > b');
+  f.fails(['drop', 'f/A1'], /--quote/);
+  f.fails(['drop', 'f/A1', '--quote', 'overkill'], /uncommitted changes/);
+  f.sh(f.wt('api', 'A1'), 'rm b');
+
+  assert.match(f.ok(['drop', 'f/A1', '--quote', 'overkill']), new RegExp(`back at ${accepted.slice(0, 10)}, in round 1 triage; triage again with the user's words:\\n#1 confirmed \\[high\\] s$`, 'm'));
+  assert.equal(f.sh(f.wt('api', 'A1'), 'git rev-parse HEAD && cat a'), `${accepted}\none`);
+  assert.deepEqual([f.status('A1').status, f.status('A1').head_sha, f.status('A1').round], ['triage', accepted, 1]);
+  assert.match(readFileSync(join(f.status('A1').dir, 'decisions.md'), 'utf8'), /Dropped the work after [0-9a-f]{10} \([0-9a-f]{10}\): overkill/);
+  f.fails(['drop', 'f/A1', '--quote', 'again'], /triage; drop is for work after an acceptance/);
+  f.ok(['triage', 'f/A1', '1', 'rejected', '--reason', 'User: "overkill"']);
+  f.ok(['approve', 'f/A1']);
+  f.ok(['integrate', 'f/A1', '--file', '-'], 'feat: a');
+  assert.equal(f.sh(join(f.root, 'api'), 'git show feat/f:a'), 'one');
+});

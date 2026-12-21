@@ -39,7 +39,7 @@
       "base": "origin/develop",
       "link": [".env"],
       "seedIgnored": { "exclude": ["(^|/)(build|\\.dart_tool|Pods|ephemeral|\\.symlinks|\\.gradle|\\.idea|xcuserdata|\\.lexical|example|coverage|target)/", "(^|/)\\.aider", "\\.(log|profraw|DS_Store)$", "(^|/)\\.DS_Store$", "(^|/)\\.env", "flutter-plugins", "(^|/)\\.openapi-tmp"] },
-      "setup": ["mise trust -q mise.toml", "mkdir -p build/ios/SourcePackages build/macos/SourcePackages", "mise exec -- flutter pub get"],
+      "setup": ["mise trust -q mise.toml", "mkdir -p build/ios/SourcePackages build/macos/SourcePackages", "mise exec -- flutter pub get", "mise run --force core_gen_intl"],
       "gate": ["files=$(git diff --name-only --diff-filter=ACMR \"$TASKFLOW_BASE\" -- '*.dart'); [ -z \"$files\" ] || echo \"$files\" | tr '\\n' '\\0' | xargs -0 mise exec -- dart format --output=none --set-exit-if-changed"],
       "applyContract": "mise exec -- bash scripts/run_openapi_generator.sh --source local"
     },

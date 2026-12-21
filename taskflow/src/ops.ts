@@ -465,6 +465,36 @@ export function accept(db: DatabaseSync, t: Task, quote: string): void {
   tidy(t, () => closeTabs(db, t));
 }
 
+/**
+ * The human wants the work since they accepted the task thrown away, say fixes for findings they now think
+ * unnecessary. The worktree goes back to the accepted commit, which passed the gate and was accepted, so it needs no
+ * implementer, gate or human review again. If the AI review already read that commit, the task returns to that
+ * round's triage; otherwise it waits for the AI review. The dropped commits stay reachable from the event.
+ */
+export function drop(db: DatabaseSync, t: Task, quote: string): string {
+  if (!t.accepted_sha) throw new Error(`${ref(t)} was never accepted; there is nothing to go back to`);
+  if (!['running', 'blocked', 'reported', 'gate_failed', 'gate_passed', 'inbox'].includes(t.status)) throw new Error(`${ref(t)} is ${t.status}; drop is for work after an acceptance`);
+  const where = () => {
+    const head = git(t.worktree!, 'rev-parse', 'HEAD');
+    if (head === t.accepted_sha) throw new Error(`${ref(t)} is already at the accepted commit`);
+    if (tryGit(t.worktree!, 'merge-base', '--is-ancestor', t.accepted_sha!, head) === undefined) throw new Error(`the accepted commit ${t.accepted_sha!.slice(0, 10)} is not in this branch's history any more`);
+    return head;
+  };
+  where();
+  // Then the implementer goes, so that it doesn't commit while the branch moves under it. Its session stays for "changes".
+  closeTabs(db, t);
+  const dirty = git(t.worktree!, 'status', '--porcelain');
+  if (dirty) throw new Error(`uncommitted changes in ${t.worktree}, which drop won't discard: ask the user\n${dirty}`);
+  const head = where();
+  git(t.worktree!, 'reset', '--quiet', '--hard', t.accepted_sha);
+  const reviewed = t.reviewed_sha === t.accepted_sha;
+  move(db, t, reviewed ? 'triage' : 'ai_review', `dropped ${head.slice(0, 10)}: "${quote}"`, { head_sha: t.accepted_sha });
+  decide(t, `Dropped the work after ${t.accepted_sha.slice(0, 10)} (${head.slice(0, 10)}): ${quote}`);
+  if (!reviewed) return `${ref(t)}: back at ${t.accepted_sha.slice(0, 10)}; run ai-review`;
+  const left = findingsOf(db, t).filter((f) => f.status !== 'rejected');
+  return `${ref(t)}: back at ${t.accepted_sha.slice(0, 10)}, in round ${t.round} triage${left.length ? `; triage again with the user's words:\n${left.map((f) => `#${f.n} ${f.status} [${f.severity}] ${f.summary}`).join('\n')}` : '; approve it'}`;
+}
+
 export function takeover(db: DatabaseSync, t: Task): void {
   event(db, t.flow, t.id, 'takeover');
   move(db, t, 'running', 'human takeover');

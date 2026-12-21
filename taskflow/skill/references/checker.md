@@ -51,6 +51,11 @@ Check each finding in `findings.json` against the code, then give it one status:
 - `escalated`: it's a design choice the owner should make, or the code can't settle it. The reason says what the
   owner has to decide.
 
+A finding about a case the spec doesn't cover, whose fix adds behavior or machinery the spec doesn't ask for (retries,
+loading states, async sources, new handling of rare inputs), is a scope decision: `escalated`, even when the case is
+real. Say in the reason how big the fix would be. `confirmed` is for the spec's own behavior going wrong, or a bug the
+change brought in.
+
 Don't reject a finding because it is small, unlikely or inconvenient to fix. Real but small is `confirmed`.
 
 Reply with only this JSON, one entry for every finding:
