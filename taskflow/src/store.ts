@@ -11,7 +11,8 @@ export type Status =
 /** The only moves a task can make. Integration re-checks the commit on top of this. */
 const MOVES: Record<Status, Status[]> = {
   draft: ['planned', 'cancelled'],
-  planned: ['draft', 'running', 'cancelled'],
+  // An integration task goes straight to integrated: the human checks feat/FLOW and records the result with verify.
+  planned: ['draft', 'running', 'integrated', 'cancelled'],
   running: ['reported', 'blocked', 'cancelled'],
   blocked: ['running', 'reported', 'cancelled'],
   reported: ['gate_passed', 'gate_failed', 'running', 'cancelled'],

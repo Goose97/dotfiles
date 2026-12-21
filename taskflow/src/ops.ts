@@ -178,6 +178,7 @@ export async function updateContract(db: DatabaseSync, c: Config, t: Task): Prom
 export async function start(db: DatabaseSync, c: Config, t: Task): Promise<void> {
   const retry = t.status === 'blocked' && !t.session_id;
   if (!t.ready && !retry) throw new Error(`${ref(t)} isn't ready (${t.status}; needs ${t.deps.join(', ') || 'plan approval'})`);
+  if (t.category === 'integration') throw new Error(`${ref(t)} is for the human to check on ${flowBranch(t.flow)}; they record the result with "verify"`);
   const r = c.repos[t.repo];
   const tip = ensureFlowBranch(c, t.repo, t.flow);
   const branch = `taskflow/${t.flow}/${t.id}`;
@@ -586,6 +587,20 @@ export async function integrate(db: DatabaseSync, c: Config, t: Task, message: s
   return merged;
 }
 
+/** The human ran feat/FLOW in both repos. A pass completes the task; a failure keeps it waiting for fix tasks. */
+export function verify(db: DatabaseSync, c: Config, t: Task, outcome: string, note: string): string {
+  if (t.category !== 'integration') throw new Error(`${ref(t)} is ${t.category}; verify is for integration tasks`);
+  if (!['pass', 'fail'].includes(outcome)) throw new Error('the outcome is pass or fail');
+  if (!t.ready) throw new Error(`${ref(t)} isn't ready (${t.status}; needs ${t.deps.join(', ') || 'plan approval'})`);
+  if (outcome === 'fail' && !note) throw new Error('say what broke');
+  const at = Object.keys(c.repos).map((r) => `${r} ${flowTip(c, r, t.flow)?.slice(0, 10) ?? 'none'}`).join(', ');
+  const text = `${at}${note ? `: ${note}` : ''}`;
+  if (outcome === 'pass') move(db, t, 'integrated', `passed at ${text}`);
+  else tx(db, () => event(db, t.flow, t.id, 'integration_failed', `at ${text}`));
+  decide(t, `Integration ${outcome === 'pass' ? 'passed' : 'failed'} at ${text}`);
+  return `${ref(t)}: ${outcome === 'pass' ? 'integrated' : 'failed; the coordinator plans fixes'}`;
+}
+
 export type Commit = { repo: string; sha: string; at: string; subject: string; added: number; removed: number };
 /** What is on each repo's feature branch and not on its base, newest first. Read from git, so it includes commits made by hand. */
 export function commits(c: Config, flow: string): Commit[] {
@@ -626,6 +641,9 @@ export async function wait(db: DatabaseSync, flow: string, since: number, minute
       return e.id > since ? [`${ref(t)} ${e.type}: ${e.detail}`] : [];
     });
     for (const t of all) if (t.status === 'running' && t.block_id && !tabAlive(t.block_id)) news.push(`${ref(t)} tab closed without a report`);
+    const checked = db.prepare(`SELECT e.task, e.type, e.detail FROM events e JOIN tasks t ON t.flow = e.flow AND t.id = e.task
+      WHERE e.flow = ? AND e.id > ? AND t.category = 'integration' AND e.type IN ('integrated', 'integration_failed') ORDER BY e.id`).all(flow, since) as { task: string; type: string; detail: string }[];
+    for (const e of checked) news.push(`${flow}/${e.task} ${e.type === 'integrated' ? 'integration passed' : 'integration failed'}: ${e.detail}`);
     if (news.length) return `${news.join('\n')}\nnext: --since ${last}`;
     if (Date.now() > until) return `nothing yet; running: ${all.filter((t) => t.status === 'running').map(ref).join(', ') || 'none'}\nnext: --since ${last}`;
     await new Promise((r) => setTimeout(r, 3000));

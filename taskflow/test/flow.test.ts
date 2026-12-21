@@ -109,6 +109,33 @@ test('a contract unblocks the client, and a changed contract makes it stale', ()
   assert.equal(f.sh(join(f.root, 'api'), 'cat .env && git branch --show-current'), 'SECRET\nmain');
 });
 
+test('the human verifies the integration task, and wait reports it', () => {
+  const f = setup();
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }, { id: 'I1', repo: 'client', category: 'integration', deps: ['A1'] }]));
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.fails(['verify', 'f/I1', 'pass'], /isn't ready/);
+  f.fails(['verify', 'f/A1', 'pass'], /for integration tasks/);
+  f.ok(['start', 'f/A1']);
+  f.work('api', 'A1', 'echo a > a');
+  f.land('A1');
+  f.fails(['start', 'f/I1'], /for the human/);
+  const since = f.ok(['wait', 'f', '--minutes', '0']).match(/--since (\d+)/)![1];
+
+  f.fails(['verify', 'f/I1', 'fail'], /what broke/);
+  f.ok(['verify', 'f/I1', 'fail', 'the list', 'is empty']);
+  assert.equal(f.status('I1').status, 'planned');
+  const failed = f.ok(['wait', 'f', '--since', since, '--minutes', '0']);
+  assert.match(failed, /f\/I1 integration failed: at api [0-9a-f]{10}, client none: the list is empty/);
+  const next = failed.match(/--since (\d+)/)![1];
+  assert.match(f.ok(['wait', 'f', '--since', next, '--minutes', '0']), /nothing yet/);
+
+  f.ok(['verify', 'f/I1', 'pass']);
+  assert.equal(f.status('I1').status, 'integrated');
+  assert.match(f.ok(['wait', 'f', '--since', next, '--minutes', '0']), /f\/I1 integration passed/);
+  f.fails(['verify', 'f/I1', 'pass'], /isn't ready/);
+  assert.match(readFileSync(join(JSON.parse(f.ok(['show', 'f/I1'])).dir, 'decisions.md'), 'utf8'), /Integration failed[\s\S]*Integration passed/);
+});
+
 test('the feature branch has no worktree, and follows the checkout that has it', () => {
   const f = setup();
   const api = join(f.root, 'api');

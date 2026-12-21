@@ -22,6 +22,9 @@ adds review-map when I want it, in a minimized floating pane (cmd+b).
 Accepting a task closes that tab; its worktree goes once the commit lands, because the adversarial review and
 rebase still need it.
 
+The integration task is mine: nobody starts it. When it's ready I check out `feat/<flow>` in both repos, run them,
+and record the result with `peanut taskflow verify FLOW/TASK pass` or `fail what broke`, which wakes the coordinator.
+
 Start Claude Code on Fable and run `/taskflow`, or start pi and run `/skill:taskflow`, then describe the feature. `peanut taskflow help` lists every command
 The coordinator starts the web UI (http://127.0.0.1:4747) and opens it. `peanut taskflow ui` does it by hand. pi has no
 background commands, so `pi/taskflow.ts` (an extension `install.sh` links into `~/.pi/agent/extensions`) adds a

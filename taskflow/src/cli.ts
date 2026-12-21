@@ -17,7 +17,7 @@ Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. 
             plan approve FLOW --quote TEXT   the human approved every draft task
             ls [FLOW] [--json]               every flow and its tasks; show REF prints a task's files and findings
 Implement   start REF...                     worktree, setup, contract, Rex tab (slow: run in background)
-            wait FLOW [--since N] [--minutes 30]   until a task is reported or blocked
+            wait FLOW [--since N] [--minutes 30]   until a task is reported or blocked, or an integration is verified
             message REF TEXT                 tell a running or blocked implementer something
             resume REF                       reopen a closed tab
 Worker      brief REF | spec REF | feedback REF   print instructions and spec, the spec, the latest feedback
@@ -36,6 +36,7 @@ Review      gate REF                         run the checks
             triage REF N confirmed|rejected|escalated --reason TEXT
             approve REF                      every finding is dealt with
 Integrate   integrate REF --file MSG|-       rebase, recheck, one squashed commit on feat/FLOW, then cleanup
+            verify REF pass|fail [NOTE...]   the human ran feat/FLOW for an integration task; fail needs a note
             contract apply REF               move a task to the latest contract
             contract ack REF --reason TEXT   an integrated task needs no change for it
             cancel REF --quote TEXT          then cleanup REF removes the worktree and tab
@@ -160,6 +161,7 @@ async function main(): Promise<void> {
     case 'triage': ops.triage(db, t(), Number(args[1]), args[2], need(o.reason, '--reason')); return;
     case 'approve': ops.approve(db, t()); return done(args[0]);
     case 'integrate': return console.log(await ops.integrate(db, c, t(), body()));
+    case 'verify': return console.log(ops.verify(db, c, t(), need(args[1], 'pass or fail'), args.slice(2).join(' ').trim()));
     case 'contract': {
       const x = task(db, need(args[1], 'FLOW/TASK'));
       if (args[0] === 'ack') {

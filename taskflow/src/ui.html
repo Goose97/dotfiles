@@ -37,9 +37,10 @@ const $=s=>document.querySelector(s),NS='http://www.w3.org/2000/svg';let data,se
 const el=(tag,props={},...kids)=>{const e=document.createElement(tag);for(const[k,v]of Object.entries(props))k.startsWith('on')||k==='className'||k==='textContent'?e[k]=v:e.setAttribute(k,v);e.append(...kids.filter(k=>k!=null));return e};
 const sv=(tag,at,text)=>{const e=document.createElementNS(NS,tag);for(const k in at)e.setAttribute(k,at[k]);if(text!=null)e.textContent=text;return e};
 const LABEL={draft:'draft: approve the plan',planned:'waiting on dependencies',running:'implementing',blocked:'blocked',reported:'reported',gate_failed:'checks failed',gate_passed:'checks passed',inbox:'your review',ai_review:'AI review',triage:'triaging findings',approved:'approved',integrated:'integrated',cancelled:'cancelled'};
-const label=t=>t.ready?'ready to start':LABEL[t.status];
+const yours=t=>t.ready&&t.category==='integration';
+const label=t=>yours(t)?'your check: run feat/'+t.flow:t.ready?'ready to start':LABEL[t.status];
 const escalated=t=>data.findings.some(f=>f.task===t.id&&f.round===t.round&&f.status==='escalated')&&t.status==='triage';
-const waiting=t=>['draft','inbox','blocked'].includes(t.status)||escalated(t);
+const waiting=t=>['draft','inbox','blocked'].includes(t.status)||escalated(t)||yours(t);
 const tone=t=>t.stale||t.status==='gate_failed'?'bad':waiting(t)?'you':t.status==='integrated'?'ok':['planned','cancelled'].includes(t.status)&&!t.ready?'idle':'run';
 const cut=(s,n)=>s.length>n?s.slice(0,n-1)+'…':s;
 // The markdown that specs, reports and packets use. Unknown syntax stays visible as plain text.
@@ -120,7 +121,7 @@ function commits(){
 }
 function render(){
   const w=data.tasks.filter(waiting),drafts=w.filter(t=>t.status==='draft'),rest=w.filter(t=>t.status!=='draft');
-  $('#inbox').replaceChildren(...(w.length?[...(drafts.length?[el('button',{textContent:`Approve the plan (${drafts.length} tasks)`,onclick:()=>pick(drafts[0].id)})]:[]),...rest.map(t=>el('button',{textContent:`${t.id} ${t.title}: ${escalated(t)?'finding needs you':t.status==='inbox'?t.review.modes.join(' + '):'blocked'}`,onclick:()=>pick(t.id)}))]:[el('span',{textContent:'Nothing right now.'})]));
+  $('#inbox').replaceChildren(...(w.length?[...(drafts.length?[el('button',{textContent:`Approve the plan (${drafts.length} tasks)`,onclick:()=>pick(drafts[0].id)})]:[]),...rest.map(t=>el('button',{textContent:`${t.id} ${t.title}: ${escalated(t)?'finding needs you':t.status==='inbox'?t.review.modes.join(' + '):yours(t)?'check it, then peanut taskflow verify '+t.flow+'/'+t.id+' pass|fail':'blocked'}`,onclick:()=>pick(t.id)}))]:[el('span',{textContent:'Nothing right now.'})]));
   document.title=(w.length?`(${w.length}) `:'')+'taskflow';graph();commits();side();
   $('#log').replaceChildren(...data.events.map(e=>el('div',{textContent:`${new Date(e.at).toLocaleTimeString()}  ${e.task??'flow'}  ${e.type.replaceAll('_',' ')}${e.detail?': '+cut(e.detail,160):''}`})));
 }
