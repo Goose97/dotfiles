@@ -5,15 +5,18 @@
     "claude": {
       "coordinator": "claude",
       "implementer": { "harness": "claude", "model": "opus" },
-      "reviewer": { "harness": "pi", "model": "antigravity/gemini-4-neon" }
+      "reviewer": { "harness": "pi", "model": "antigravity/gemini-4-neon" },
+      "checker": { "harness": "claude", "model": "claude-opus-5-5" }
     },
     "pi": {
       "coordinator": "pi",
       "implementer": { "harness": "pi", "model": "antigravity/gemini-4-neon" },
-      "reviewer": { "harness": "claude", "model": "claude-opus-5-5" }
+      "reviewer": { "harness": "claude", "model": "claude-opus-5-5" },
+      "checker": { "harness": "claude", "model": "claude-opus-5-5" }
     }
   },
   "reviewer": { "timeoutMinutes": 20 },
+  "checker": { "timeoutMinutes": 15 },
   "reviewMapPlugin": "~/workspace/pancake-work/pancake-work-skills/plugins/review-map",
   "maxReviewRounds": 2,
   "port": 4747,

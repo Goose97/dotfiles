@@ -5,10 +5,10 @@ and Rex tabs, I review, a second model reviews adversarially, and each task land
 
 A preset in `config/config.json` says who does what. `peanut taskflow presets` lists them:
 
-| Preset | Coordinator | Implementers | Reviewer |
-|---|---|---|---|
-| `claude` (default) | Claude Code | Claude Code, `opus` | pi, Gemini |
-| `pi` | pi | pi, Gemini | Claude Code, `claude-opus-5-5` |
+| Preset | Coordinator | Implementers | Reviewer | Checker |
+|---|---|---|---|---|
+| `claude` (default) | Claude Code | Claude Code, `opus` | pi, Gemini | Claude Code, `claude-opus-5-5` |
+| `pi` | pi | pi, Gemini | Claude Code, `claude-opus-5-5` | Claude Code, `claude-opus-5-5` |
 
 The coordinator is wherever I start the skill, and a new flow takes the preset made for that harness; `plan import
 --preset NAME` picks another. A task keeps the implementer it started with, so changing a flow's preset only affects
@@ -19,6 +19,12 @@ review-map from `reviewMapPlugin` with `--plugin-dir`, since it isn't installed 
 `claude -p` limited to Read, Grep and Glob. For my review, the
 implementer's tab gets nvim with `:PrReview` on the left. `peanut taskflow review-map` in that tab
 adds review-map when I want it, in a minimized floating pane (cmd+b).
+The checker reads each task for the coordinator (`peanut taskflow check`, which the gate runs once its checks pass): spec, report and diff, and
+then only what changed since its last read, or the adversarial findings against the code. It runs headless in the
+same clean export as the adversarial review. The coordinator keeps its verdict instead of the diff, which keeps its
+context small over a long flow; decisions I make in conversation go into `peanut taskflow note`, so compacting the
+coordinator loses nothing.
+
 Accepting a task closes that tab; its worktree goes once the commit lands, because the adversarial review and
 rebase still need it.
 

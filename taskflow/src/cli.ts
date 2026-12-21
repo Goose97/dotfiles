@@ -15,7 +15,9 @@ Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. 
                                              this; for an existing one, --preset changes it for tasks not started yet
             presets                          the presets in config.json
             plan approve FLOW --quote TEXT   the human approved every draft task
-            ls [FLOW] [--json]               every flow and its tasks; show REF prints a task's files and findings
+            ls [FLOW] [--json]               every flow and its tasks, and the user's notes
+            show REF [--json]                a task's commits, tab, files and findings; --json: every field
+            note FLOW|REF TEXT               record a decision the user made in conversation
 Implement   start REF...                     worktree, setup, contract, Rex tab (slow: run in background)
             wait FLOW [--since N] [--minutes 30]   until a task is reported or blocked, or an integration is verified
             message REF TEXT                 tell a running or blocked implementer something
@@ -24,7 +26,9 @@ Worker      brief REF | spec REF | feedback REF   print instructions and spec, t
             report REF --file F|-            commit first; hands the work back
             block REF REASON                 stop and ask
             lock NAME -- COMMAND...          run while holding a shared resource
-Review      gate REF                         run the checks
+Review      gate REF [--no-check]            run the checks; when they pass, check runs too (slow: background)
+            check REF                        a model reads the work for you: after the gate, a verdict, complexity
+                                             and a summary file; in triage, a status for each finding
             submit REF --complexity L --file F|- [--behavior-unchanged WHY]
             review REF                       reopen the review panes in the implementer's tab; submit opens them
             review-map [REF] [--force]       the human wants pi's guided walkthrough; REF defaults to this worktree's
@@ -51,7 +55,7 @@ const { positionals: [cmd, ...args], values: o } = parseArgs({
   allowPositionals: true,
   options: {
     quote: { type: 'string' }, file: { type: 'string' }, reason: { type: 'string' }, since: { type: 'string' }, minutes: { type: 'string' },
-    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, preset: { type: 'string' }, detach: { type: 'boolean' }, open: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean', short: 'f' }, help: { type: 'boolean', short: 'h' },
+    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, preset: { type: 'string' }, detach: { type: 'boolean' }, open: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean', short: 'f' }, 'no-check': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   },
 });
 
@@ -102,15 +106,18 @@ async function main(): Promise<void> {
       const here = currentHarness();
       for (const [name, p] of Object.entries(c.presets)) {
         const marks = [name === c.defaultPreset && 'default', p.coordinator === here && `made for this harness (${here})`].filter(Boolean).join(', ');
-        console.log(`${name.padEnd(10)} coordinator ${p.coordinator} · implementer ${p.implementer.harness} ${p.implementer.model} · reviewer ${p.reviewer.harness} ${p.reviewer.model}${marks ? `  (${marks})` : ''}`);
+        console.log(`${name.padEnd(10)} coordinator ${p.coordinator} · implementer ${p.implementer.harness} ${p.implementer.model} · reviewer ${p.reviewer.harness} ${p.reviewer.model} · checker ${p.checker.harness} ${p.checker.model}${marks ? `  (${marks})` : ''}`);
       }
       return;
     }
     case 'show': {
       const x = t();
+      if (!o.json) return console.log(ops.showTask(db, x));
       console.log(JSON.stringify({ ...x, dir: taskDir(x.flow, x.id), findings: ops.findingsOf(db, x) }, null, 2));
       return;
     }
+    case 'note': return console.log(ops.note(db, need(args[0], 'FLOW or FLOW/TASK'), need(args.slice(1).join(' '), 'TEXT')));
+    case 'check': return console.log(ops.check(db, c, t()));
     case 'start': {
       let failed = false;
       for (const r of args) {
@@ -139,9 +146,16 @@ async function main(): Promise<void> {
       return;
     }
     case 'gate': {
-      if (!(await ops.gate(db, c, t()))) process.exitCode = 1;
+      const passed = await ops.gate(db, c, t());
       const x = t();
-      return console.log(`${args[0]}: ${x.status} (${taskDir(x.flow, x.id)}/gate.log)`);
+      console.log(`${args[0]}: ${x.status} (${taskDir(x.flow, x.id)}/gate.log)`);
+      if (!passed) { process.exitCode = 1; return; }
+      if (o['no-check']) return;
+      // The checks passed whatever the checker does: its failure is reported, not the gate's.
+      try { console.log(ops.check(db, c, x)); } catch (e) {
+        console.log(`check failed: ${(e as Error).message}\nrun "check ${args[0]}" again`);
+      }
+      return;
     }
     case 'submit': {
       const level = need(o.complexity, '--complexity') as Level;
@@ -203,6 +217,8 @@ async function main(): Promise<void> {
       const flags = [x.ready && 'READY', x.stale && 'STALE CONTRACT', x.sensitive && 'sensitive'].filter(Boolean).join(' ');
       console.log(`  ${x.id.padEnd(14)} ${styleText(color(x), x.status.padEnd(12))} ${x.repo.padEnd(7)} ${`${x.category}/${x.actual_complexity ?? x.complexity}`.padEnd(19)} ${x.title}${x.deps.length ? `  ← ${x.deps.join(', ')}` : ''} ${flags}`);
     }
+    const notes = ops.notes(flow);
+    if (notes) console.log(`  notes:\n${notes.replace(/^/gm, '    ')}`);
   }
 }
 

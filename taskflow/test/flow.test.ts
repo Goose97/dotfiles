@@ -37,8 +37,8 @@ exit 0\n`);
   const config = {
     worktreeRoot: join(root, 'wt'), reviewer: { timeoutMinutes: 1 }, maxReviewRounds: 2, port: 0, defaultPreset: 'claude',
     presets: {
-      claude: { coordinator: 'claude', implementer: { harness: 'claude', model: 'opus' }, reviewer: { harness: 'pi', model: 'm' } },
-      pi: { coordinator: 'pi', implementer: { harness: 'pi', model: 'pm' }, reviewer: { harness: 'claude', model: 'cm' } },
+      claude: { coordinator: 'claude', implementer: { harness: 'claude', model: 'opus' }, reviewer: { harness: 'pi', model: 'm' }, checker: { harness: 'claude', model: 'ck' } },
+      pi: { coordinator: 'pi', implementer: { harness: 'pi', model: 'pm' }, reviewer: { harness: 'claude', model: 'cm' }, checker: { harness: 'claude', model: 'ck' } },
     },
     reviewMapPlugin: '/plugins/review-map',
     repos: {
@@ -53,7 +53,7 @@ exit 0\n`);
   const cli = (args: string[], input = '', extra: NodeJS.ProcessEnv = {}) => spawnSync(CLI, ['taskflow', ...args], { env: { ...env, ...extra }, input, encoding: 'utf8' });
   const ok = (args: string[], input?: string, extra?: NodeJS.ProcessEnv) => { const r = cli(args, input, extra); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`); return r.stdout; };
   const fails = (args: string[], why: RegExp, input?: string) => { const r = cli(args, input); assert.notEqual(r.status, 0, args.join(' ')); assert.match(r.stderr, why); };
-  const status = (id: string) => JSON.parse(ok(['show', `f/${id}`]));
+  const status = (id: string) => JSON.parse(ok(['show', `f/${id}`, '--json']));
   const plan = (tasks: object[]) => {
     writeFileSync(join(root, 'plan.json'), JSON.stringify({ flow: 'f', title: 'F', tasks: tasks.map((t) => ({ title: 'T', goal: 'g', scope: { in: ['s'], out: [] }, done_when: ['d'], complexity: 'low', ...t })) }));
     return ['plan', 'import', join(root, 'plan.json')];
@@ -133,7 +133,7 @@ test('the human verifies the integration task, and wait reports it', () => {
   assert.equal(f.status('I1').status, 'integrated');
   assert.match(f.ok(['wait', 'f', '--since', next, '--minutes', '0']), /f\/I1 integration passed/);
   f.fails(['verify', 'f/I1', 'pass'], /isn't ready/);
-  assert.match(readFileSync(join(JSON.parse(f.ok(['show', 'f/I1'])).dir, 'decisions.md'), 'utf8'), /Integration failed[\s\S]*Integration passed/);
+  assert.match(readFileSync(join(JSON.parse(f.ok(['show', 'f/I1', '--json'])).dir, 'decisions.md'), 'utf8'), /Integration failed[\s\S]*Integration passed/);
 });
 
 test('the feature branch has no worktree, and follows the checkout that has it', () => {
@@ -328,4 +328,54 @@ test('specs keep lists and code readable', () => {
     sections: [{ title: 'Shape', lang: 'json', code: ['{', '  "a": 1', '}'], items: ['`a` is a number'] }], notes: ['n'] }]));
   const spec = readFileSync(join(f.root, 'state/flows/f/tasks/A/spec.md'), 'utf8');
   assert.ok(spec.includes('## In scope\n- one\n- two\n  - two a\n\n## Out of scope\n- three\n\n## Shape\n```json\n{\n  "a": 1\n}\n```\n\n- `a` is a number\n'), spec);
+});
+
+test('check reads the work for the coordinator, then only what changed, then the findings', () => {
+  const f = setup();
+  const answer = (x: object) => writeFileSync(join(f.root, 'review.json'), JSON.stringify(x));
+  const stdin = () => readFileSync(join(f.root, 'claude-stdin.txt'), 'utf8');
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]));
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  assert.match(f.ok(['note', 'f', 'Only workspace admins approve.\nNot channel admins.']), /f: noted/);
+  assert.match(f.ok(['ls', 'f']), /notes:\n {4}- Only workspace admins approve\. Not channel admins\./);
+  f.ok(['start', 'f/A1']);
+  f.fails(['check', 'f/A1'], /check runs after the gate/);
+  f.work('api', 'A1', 'echo one > a');
+
+  // The gate runs the check once its checks pass; a checker that fails doesn't fail the gate.
+  writeFileSync(join(f.root, 'review.json'), 'looks fine');
+  assert.match(f.ok(['gate', 'f/A1']), /f\/A1: gate_passed .*\ncheck failed: the checker returned no JSON\nrun "check f\/A1" again/);
+  answer({ verdict: 'changes', complexity: 'low', summary: '', changes: ['a:1 misses done_when'] });
+  const back = f.ok(['check', 'f/A1']);
+  assert.match(back, /f\/A1: changes \(read the whole task\)\n- a:1 misses done_when\nto send them: changes f\/A1 --file (\S+)/);
+  assert.equal(readFileSync(back.match(/--file (\S+)/)![1], 'utf8'), '- a:1 misses done_when\n');
+  assert.equal(readFileSync(join(f.root, 'claude-args.txt'), 'utf8').trim(),
+    '-p --model ck --no-session-persistence --strict-mcp-config --disable-slash-commands --tools Read,Grep,Glob');
+  assert.match(stdin(), /<file path=".taskflow-review\/decisions.md">\n- Only workspace admins approve[\s\S]*<file path=".taskflow-review\/report.md">\ndone[\s\S]*You read a task's work[\s\S]*Your job this time: the work\.$/);
+  assert.doesNotMatch(stdin(), /path=".taskflow-review\/since-last-check/);
+  assert.ok(!/^\.env$/m.test(readFileSync(join(f.root, 'claude-saw.txt'), 'utf8')));
+  assert.equal(f.status('A1').status, 'gate_passed');
+
+  f.ok(['changes', 'f/A1', '--file', '-'], 'a:1 misses done_when');
+  f.work('api', 'A1', 'echo two > a');
+  answer({ verdict: 'submit', complexity: 'medium', summary: '**What changed:** a', changes: [] });
+  const ready = f.ok(['gate', 'f/A1']);
+  assert.match(ready, /f\/A1: submit, complexity medium \(planned low\) \(read changes since [0-9a-f]{10}\)\nsummary: (\S+)\nto submit: submit f\/A1 --complexity medium --file \1/);
+  assert.match(stdin(), /<file path=".taskflow-review\/feedback.md">\na:1 misses[\s\S]*<file path=".taskflow-review\/since-last-check.diff">\n[\s\S]*-one\n\+two[\s\S]*"verdict": "changes"/);
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'medium', '--file', ready.match(/summary: (\S+)/)![1]]), /\*\*What changed:\*\* a/);
+
+  f.ok(['note', 'f/A1', 'Empty lists are fine here.']);
+  f.ok(['accept', 'f/A1', '--quote', 'ok']);
+  f.review([FINDING, { ...FINDING, summary: 't' }]);
+  f.ok(['ai-review', 'f/A1']);
+  answer({ findings: [{ n: 1, status: 'confirmed', reason: 'empty a breaks' }] });
+  f.fails(['check', 'f/A1'], /left out finding #2/);
+  answer({ findings: [{ n: 1, status: 'confirmed', reason: 'empty a breaks' }, { n: 2, status: 'rejected', reason: 'decided' }] });
+  assert.equal(f.ok(['check', 'f/A1']).trim(), '#1 confirmed: empty a breaks\n   (s)\n#2 rejected: decided\n   (t)');
+  assert.match(stdin(), /Noted: Empty lists are fine here\.[\s\S]*"summary": "t"[\s\S]*Your job this time: the findings\.$/);
+
+  const shown = f.ok(['show', 'f/A1']);
+  assert.match(shown, /^f\/A1 {2}triage {2}api logic\/medium {2}T\n/);
+  assert.match(shown, /checked [0-9a-f]{10} accepted [0-9a-f]{10}/);
+  assert.match(shown, /#2 open \[high\] file:1 t/);
 });

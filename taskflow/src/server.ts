@@ -9,7 +9,7 @@ import { commits } from './ops.ts';
 import { pathsIn } from './paths.ts';
 import { tasks } from './store.ts';
 
-const DOC = /^(spec|report|packet|decisions|feedback-\d+)\.md$|^(gate|setup|integrate)\.log$|^review-\d+\.txt$/;
+const DOC = /^(spec|report|packet|decisions|feedback-\d+|check-summary|check-changes)\.md$|^(gate|setup|integrate)\.log$|^(review|check)-\d+\.txt$|^check-\d+\.json$/;
 
 // Read at startup, so a server can tell that the code on disk is newer than what it runs.
 const src = join(ROOT, 'src');

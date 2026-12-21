@@ -24,6 +24,8 @@ export type Preset = {
   coordinator: Harness;
   implementer: { harness: Harness; model: string };
   reviewer: { harness: Harness; model: string };
+  /** Reads each task for the coordinator, so the coordinator keeps the verdict and not the diff. */
+  checker: { harness: Harness; model: string };
 };
 export type Config = {
   worktreeRoot: string;
@@ -32,6 +34,8 @@ export type Config = {
   /** The review-map plugin for a Claude Code reviewer, which doesn't have it installed. pi has it as a package. */
   reviewMapPlugin?: string;
   reviewer: { timeoutMinutes: number };
+  /** Defaults to the reviewer's. */
+  checker?: { timeoutMinutes: number };
   maxReviewRounds: number;
   port: number;
   repos: Record<string, RepoConfig>;
@@ -46,6 +50,7 @@ export function loadConfig(): Config {
     if (!HARNESSES.includes(p.coordinator)) throw new Error(`config: preset ${name}: coordinator is ${HARNESSES.join(' or ')}`);
     if (!HARNESSES.includes(p.implementer?.harness) || !p.implementer.model) throw new Error(`config: preset ${name}: implementer needs a harness (${HARNESSES.join(' or ')}) and a model`);
     if (!HARNESSES.includes(p.reviewer?.harness) || !p.reviewer.model) throw new Error(`config: preset ${name}: reviewer needs a harness (${HARNESSES.join(' or ')}) and a model`);
+    if (!HARNESSES.includes(p.checker?.harness) || !p.checker.model) throw new Error(`config: preset ${name}: checker needs a harness (${HARNESSES.join(' or ')}) and a model`);
     if (p.reviewer.harness === 'claude' && !c.reviewMapPlugin) throw new Error(`config: preset ${name} reviews in Claude Code, which needs reviewMapPlugin`);
   }
   if (c.reviewMapPlugin) c.reviewMapPlugin = expand(c.reviewMapPlugin);

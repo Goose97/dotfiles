@@ -8,7 +8,7 @@ import { basename, dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { type Config, flowDir, type Harness, type Preset, ROOT, taskDir } from './config.ts';
-import { type Level, reviewFor } from './matrix.ts';
+import { type Level, LEVELS, reviewFor } from './matrix.ts';
 import { git, logged, run, tryGit } from './sh.ts';
 import { event, type Finding, type Item, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
 
@@ -475,10 +475,7 @@ export function takeover(db: DatabaseSync, t: Task): void {
 // ---------- AI review ----------
 
 export function parseReview(text: string): Finding[] {
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start < 0 || end < start) throw new Error('the reviewer returned no JSON');
-  const out = JSON.parse(text.slice(start, end + 1));
+  const out = lastJson(text, 'reviewer');
   if (!Array.isArray(out.findings)) throw new Error('the review has no findings array');
   for (const f of out.findings) {
     if (!['high', 'medium', 'low'].includes(f.severity) || !f.file || !f.summary || !f.scenario) throw new Error(`malformed finding: ${JSON.stringify(f)}`);
@@ -488,41 +485,140 @@ export function parseReview(text: string): Finding[] {
   return out.findings;
 }
 
-/** The reviewer sees a clean export of the commit: no .env, no build output, and not the implementer's report. */
-export async function aiReview(db: DatabaseSync, c: Config, t: Task): Promise<Finding[]> {
-  if (t.status !== 'ai_review') throw new Error(`${ref(t)} is ${t.status}, not ai_review`);
-  if (assertCommitted(t) !== t.head_sha) throw new Error('the branch moved since it was checked');
-  const dir = taskDir(t.flow, t.id);
-  const round = t.round + 1;
+type Model = { harness: Harness; model: string };
+const INPUT = '.taskflow-review';
+
+/**
+ * Runs a model headless, with read-only tools, in a clean export of the task's commit: no .env, no build output.
+ * `files` go into ${INPUT}/ there and are named in the prompt. The output is kept in `log`.
+ */
+function askModel(t: Task, who: Model, files: Record<string, string>, instructions: string, minutes: number, log: string): string {
   const tree = mkdtempSync(join(tmpdir(), 'taskflow-review-'));
   try {
     const tar = join(tree, '.tree.tar');
     git(t.worktree!, 'archive', '-o', tar, t.head_sha!);
     run('tar', ['-xf', tar, '-C', tree]);
     rmSync(tar);
-    const input = join(tree, '.taskflow-review');
-    mkdirSync(input);
-    copyFileSync(join(dir, 'spec.md'), join(input, 'spec.md'));
-    writeFileSync(join(input, 'decisions.md'), read(join(dir, 'decisions.md')) || 'None.\n');
-    writeFileSync(join(input, 'change.diff'), run('git', ['diff', '--no-color', '--no-ext-diff', `${t.base_sha}..${t.head_sha}`], t.worktree!));
-    const { reviewer } = presetOf(db, c, t.flow);
-    const files = ['spec.md', 'decisions.md', 'change.diff'].map((f) => `.taskflow-review/${f}`);
-    const instructions = read(join(REFS, 'reviewer.md'));
+    mkdirSync(join(tree, INPUT));
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(tree, INPUT, name), text);
+    const paths = Object.keys(files).map((f) => `${INPUT}/${f}`);
     // Read-only tools, no skills, MCP servers or saved session, in both harnesses.
-    const [cmd, args, stdin] = reviewer.harness === 'claude'
-      ? ['claude', ['-p', '--model', reviewer.model, '--no-session-persistence', '--strict-mcp-config', '--disable-slash-commands', '--tools', 'Read,Grep,Glob'],
-        `${files.map((f) => `<file path="${f}">\n${read(join(tree, f))}\n</file>`).join('\n\n')}\n\n${instructions}`] as const
-      : ['pi', ['-p', '--no-session', '--no-skills', '--no-mcp', '--no-approve', '--model', reviewer.model, '--tools', 'read,grep,find,ls', ...files.map((f) => `@${f}`), instructions], undefined] as const;
-    const r = spawnSync(cmd, [...args], { cwd: tree, input: stdin, encoding: 'utf8', timeout: c.reviewer.timeoutMinutes * 60_000, maxBuffer: 64 * 1024 * 1024 });
-    writeFileSync(join(dir, `review-${round}.txt`), `${r.stdout ?? ''}\n${r.stderr ?? ''}`);
-    if (r.error || r.status !== 0) throw new Error(`the reviewer failed: ${r.error?.message ?? r.stderr.trim().slice(-500)}`);
-    const findings = parseReview(r.stdout);
-    tx(db, () => findings.forEach((f, i) => db.prepare('INSERT OR REPLACE INTO findings (flow, task, round, n, severity, file, line, summary, scenario) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(t.flow, t.id, round, i + 1, f.severity, f.file, f.line ?? null, f.summary, f.scenario)));
-    move(db, t, 'triage', `round ${round}: ${findings.length} findings`, { round, reviewed_sha: t.head_sha });
-    if (!findings.length) approve(db, task(db, ref(t)));
-    return findings;
+    const [cmd, args, stdin] = who.harness === 'claude'
+      ? ['claude', ['-p', '--model', who.model, '--no-session-persistence', '--strict-mcp-config', '--disable-slash-commands', '--tools', 'Read,Grep,Glob'],
+        `${paths.map((f) => `<file path="${f}">\n${read(join(tree, f))}\n</file>`).join('\n\n')}\n\n${instructions}`] as const
+      : ['pi', ['-p', '--no-session', '--no-skills', '--no-mcp', '--no-approve', '--model', who.model, '--tools', 'read,grep,find,ls', ...paths.map((f) => `@${f}`), instructions], undefined] as const;
+    const r = spawnSync(cmd, [...args], { cwd: tree, input: stdin, encoding: 'utf8', timeout: minutes * 60_000, maxBuffer: 64 * 1024 * 1024 });
+    writeFileSync(log, `${r.stdout ?? ''}\n${r.stderr ?? ''}`);
+    if (r.error || r.status !== 0) throw new Error(`${who.harness} ${who.model} failed: ${r.error?.message ?? r.stderr.trim().slice(-500)}`);
+    return r.stdout;
   } finally { rmSync(tree, { recursive: true, force: true }); }
+}
+
+function lastJson(text: string, what: string): any {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end < start) throw new Error(`the ${what} returned no JSON`);
+  return JSON.parse(text.slice(start, end + 1));
+}
+
+/** What the owner decided, for the flow and for this task: neither model may relitigate it. */
+const decisions = (t: Task) => [read(join(flowDir(t.flow), 'notes.md')), read(join(taskDir(t.flow, t.id), 'decisions.md'))].filter(Boolean).join('\n') || 'None.\n';
+const diff = (t: Task, from: string) => run('git', ['diff', '--no-color', '--no-ext-diff', `${from}..${t.head_sha}`], t.worktree!);
+
+/** The reviewer sees the spec, the decisions and the diff, not the implementer's report. */
+export async function aiReview(db: DatabaseSync, c: Config, t: Task): Promise<Finding[]> {
+  if (t.status !== 'ai_review') throw new Error(`${ref(t)} is ${t.status}, not ai_review`);
+  if (assertCommitted(t) !== t.head_sha) throw new Error('the branch moved since it was checked');
+  const dir = taskDir(t.flow, t.id);
+  const round = t.round + 1;
+  const { reviewer } = presetOf(db, c, t.flow);
+  const files = { 'spec.md': spec(t), 'decisions.md': decisions(t), 'change.diff': diff(t, t.base_sha!) };
+  const out = askModel(t, reviewer, files, read(join(REFS, 'reviewer.md')), c.reviewer.timeoutMinutes, join(dir, `review-${round}.txt`));
+  const findings = parseReview(out);
+  tx(db, () => findings.forEach((f, i) => db.prepare('INSERT OR REPLACE INTO findings (flow, task, round, n, severity, file, line, summary, scenario) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(t.flow, t.id, round, i + 1, f.severity, f.file, f.line ?? null, f.summary, f.scenario)));
+  move(db, t, 'triage', `round ${round}: ${findings.length} findings`, { round, reviewed_sha: t.head_sha });
+  if (!findings.length) approve(db, task(db, ref(t)));
+  return findings;
+}
+
+// ---------- check: reading for the coordinator ----------
+
+type Check = { verdict: 'submit' | 'changes'; complexity: Level; summary: string; changes: string[] };
+type Verdict = { n: number; status: 'confirmed' | 'rejected' | 'escalated'; reason: string };
+
+export function parseCheck(text: string): Check {
+  const out = lastJson(text, 'checker');
+  if (!['submit', 'changes'].includes(out.verdict)) throw new Error('the check has no verdict');
+  if (!LEVELS.includes(out.complexity)) throw new Error(`the check's complexity is ${LEVELS.join(', ')}`);
+  if (!Array.isArray(out.changes) || out.changes.some((x: unknown) => typeof x !== 'string' || !x.trim())) throw new Error('the check needs a changes list');
+  if (out.verdict === 'changes' && !out.changes.length) throw new Error('the checker asked for changes without saying which');
+  if (out.verdict === 'submit' && (typeof out.summary !== 'string' || !out.summary.trim())) throw new Error('the check has no summary');
+  return out;
+}
+
+export function parseVerdicts(text: string, open: number[]): Verdict[] {
+  const out = lastJson(text, 'checker');
+  if (!Array.isArray(out.findings)) throw new Error('the check has no findings array');
+  for (const v of out.findings) {
+    if (!open.includes(v.n) || !['confirmed', 'rejected', 'escalated'].includes(v.status) || !v.reason) throw new Error(`malformed verdict: ${JSON.stringify(v)}`);
+  }
+  const missing = open.filter((n) => !out.findings.some((v: Verdict) => v.n === n));
+  if (missing.length) throw new Error(`the check left out finding ${missing.map((n) => `#${n}`).join(', ')}`);
+  return out.findings;
+}
+
+/**
+ * Reads what the coordinator would otherwise read itself, so it keeps the verdict and not the diff. After the gate:
+ * the spec, report and diff, and on later rounds what changed since the last check. In triage: each open finding
+ * against the code. It decides nothing: the coordinator acts on the result.
+ */
+export function check(db: DatabaseSync, c: Config, t: Task): string {
+  if (!['gate_passed', 'triage'].includes(t.status)) throw new Error(`${ref(t)} is ${t.status}; check runs after the gate, or on findings in triage`);
+  if (assertCommitted(t) !== t.head_sha) throw new Error('the branch moved since it was reported');
+  const dir = taskDir(t.flow, t.id);
+  const n = readdirSync(dir).filter((f) => /^check-\d+\.txt$/.test(f)).length + 1;
+  const { checker } = presetOf(db, c, t.flow);
+  const minutes = c.checker?.timeoutMinutes ?? c.reviewer.timeoutMinutes;
+  const instructions = read(join(REFS, 'checker.md'));
+  const files: Record<string, string> = { 'spec.md': spec(t), 'decisions.md': decisions(t), 'change.diff': diff(t, t.base_sha!) };
+
+  if (t.status === 'triage') {
+    const open = findingsOf(db, t).filter((f) => f.status === 'open');
+    if (!open.length) throw new Error(`${ref(t)} has no open findings`);
+    files['findings.json'] = JSON.stringify(open.map(({ n, severity, file, line, summary, scenario }) => ({ n, severity, file, line, summary, scenario })), null, 2);
+    const out = askModel(t, checker, files, `${instructions}\n\nYour job this time: the findings.`, minutes, join(dir, `check-${n}.txt`));
+    const verdicts = parseVerdicts(out, open.map((f) => f.n));
+    event(db, t.flow, t.id, 'checked', `findings: ${verdicts.map((v) => `#${v.n} ${v.status}`).join(', ')}`);
+    return verdicts.map((v) => `#${v.n} ${v.status}: ${v.reason}\n   (${open.find((f) => f.n === v.n)!.summary})`).join('\n');
+  }
+
+  files['report.md'] = read(join(dir, 'report.md'));
+  const fb = readdirSync(dir).filter((f) => /^feedback-\d+\.md$/.test(f)).length;
+  if (fb) files['feedback.md'] = read(join(dir, `feedback-${fb}.md`));
+  const since = t.checked_sha && t.checked_sha !== t.head_sha && tryGit(t.worktree!, 'merge-base', '--is-ancestor', t.checked_sha, t.head_sha!) !== undefined ? t.checked_sha : null;
+  if (since) {
+    files['since-last-check.diff'] = diff(t, since);
+    const last = readdirSync(dir).filter((f) => /^check-\d+\.json$/.test(f)).sort((a, b) => parseInt(a.slice(6)) - parseInt(b.slice(6))).at(-1);
+    if (last) files['last-check.json'] = read(join(dir, last));
+  }
+  const out = askModel(t, checker, files, `${instructions}\n\nYour job this time: the work.`, minutes, join(dir, `check-${n}.txt`));
+  const r = parseCheck(out);
+  writeFileSync(join(dir, `check-${n}.json`), JSON.stringify(r, null, 2));
+  const planned = r.complexity === t.complexity ? '' : ` (planned ${t.complexity})`;
+  tx(db, () => {
+    db.prepare('UPDATE tasks SET checked_sha = ? WHERE flow = ? AND id = ?').run(t.head_sha, t.flow, t.id);
+    event(db, t.flow, t.id, 'checked', `${t.head_sha!.slice(0, 10)}: ${r.verdict}`);
+  });
+  const scope = since ? `changes since ${since.slice(0, 10)}` : 'the whole task';
+  if (r.verdict === 'changes') {
+    const file = join(dir, 'check-changes.md');
+    writeFileSync(file, r.changes.map((x) => `- ${x}`).join('\n') + '\n');
+    return `${ref(t)}: changes (read ${scope})\n${r.changes.map((x) => `- ${x}`).join('\n')}\nto send them: changes ${ref(t)} --file ${file}`;
+  }
+  const file = join(dir, 'check-summary.md');
+  writeFileSync(file, `${r.summary.trim()}\n`);
+  return `${ref(t)}: submit, complexity ${r.complexity}${planned} (read ${scope})${r.changes.length ? `\nminor, not blocking:\n${r.changes.map((x) => `- ${x}`).join('\n')}` : ''}\nsummary: ${file}\nto submit: submit ${ref(t)} --complexity ${r.complexity} --file ${file}`;
 }
 
 type Row = Finding & { n: number; status: string; reason: string | null };
@@ -612,6 +708,42 @@ export function commits(c: Config, flow: string): Commit[] {
       return { repo, sha, at, subject, added: count('insertion'), removed: count('deletion') };
     });
   });
+}
+
+/**
+ * Records what the user decided in conversation, so that compacting or restarting the coordinator loses nothing.
+ * A flow's notes go to `ls`; a task's join its decisions. The checker and the AI reviewer see both.
+ */
+export function note(db: DatabaseSync, target: string, text: string): string {
+  const line = text.replace(/\s*\n\s*/g, ' ').trim();
+  if (target.includes('/')) {
+    const t = task(db, target);
+    decide(t, `Noted: ${line}`);
+    event(db, t.flow, t.id, 'note', line);
+    return `${ref(t)}: noted`;
+  }
+  tasks(db, target); // the flow exists
+  appendFileSync(join(flowDir(target), 'notes.md'), `- ${line}\n`);
+  event(db, target, null, 'note', line);
+  return `${target}: noted`;
+}
+export const notes = (flow: string) => read(join(flowDir(flow), 'notes.md')).trim();
+
+/** A task in a few lines: what the coordinator needs, not every column. */
+export function showTask(db: DatabaseSync, t: Task): string {
+  const sha = (s: string | null) => s?.slice(0, 10) ?? '-';
+  const dir = taskDir(t.flow, t.id);
+  const files = existsSync(dir) ? readdirSync(dir).sort().join(' ') : '';
+  const lines = [
+    `${ref(t)}  ${t.status}  ${t.repo} ${t.category}/${t.actual_complexity ?? t.complexity}${t.sensitive ? ' sensitive' : ''}${t.stale ? ' STALE CONTRACT' : ''}  ${t.title}`,
+    `deps ${t.deps.join(', ') || 'none'}${t.harness ? ` · implementer ${t.harness} ${t.model}` : ''} · round ${t.round}`,
+    `commits base ${sha(t.base_sha)} head ${sha(t.head_sha)} checked ${sha(t.checked_sha)} accepted ${sha(t.accepted_sha)} reviewed ${sha(t.reviewed_sha)} merged ${sha(t.merged_sha)}`,
+  ];
+  if (t.worktree && existsSync(t.worktree)) lines.push(`worktree ${t.worktree} (${t.branch})`);
+  if (t.block_id) lines.push(`tab ${t.block_id}`);
+  lines.push(`files ${dir}: ${files}`);
+  for (const f of findingsOf(db, t)) lines.push(`#${f.n} ${f.status} [${f.severity}] ${f.file}${f.line ? `:${f.line}` : ''} ${f.summary}${f.reason ? ` (${f.reason})` : ''}`);
+  return lines.join('\n');
 }
 
 export function message(db: DatabaseSync, c: Config, t: Task, text: string): void {
