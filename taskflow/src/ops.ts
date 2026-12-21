@@ -698,14 +698,16 @@ export async function integrate(db: DatabaseSync, c: Config, t: Task, message: s
       }
       db.prepare('UPDATE tasks SET base_sha = ?, head_sha = ?, reviewed_sha = ? WHERE flow = ? AND id = ?').run(onto, head, head, t.flow, t.id);
     }
+    // A contract task in a repo that exports nothing (a single-repo flow) lands like any other: no snapshot, no new version.
+    const exports = t.category === 'contract' && !!c.repos[t.repo].contract;
     const v = flowVersion(db, t.flow) + 1;
-    if (t.category === 'contract') await snapshotContract(c, t.repo, t.worktree!, contractDir(t.flow, v), log);
+    if (exports) await snapshotContract(c, t.repo, t.worktree!, contractDir(t.flow, v), log);
     // The task sits on the branch's tip and was checked there, so its tree is the squashed result: no checkout needed.
     const head = git(t.worktree!, 'rev-parse', 'HEAD');
     if (git(repo, 'rev-parse', `${head}^{tree}`) === git(repo, 'rev-parse', `${onto}^{tree}`)) throw new Error(`${ref(t)} changes nothing on ${branch}`);
     const sha = run('git', ['commit-tree', `${head}^{tree}`, '-p', onto, '-F', '-'], repo, message).trim();
     advance(repo, branch, sha, onto);
-    if (t.category === 'contract') db.prepare('UPDATE flows SET contract_version = ? WHERE id = ?').run(v, t.flow);
+    if (exports) db.prepare('UPDATE flows SET contract_version = ? WHERE id = ?').run(v, t.flow);
     move(db, t, 'integrated', sha.slice(0, 10), { merged_sha: sha });
     return sha;
   });

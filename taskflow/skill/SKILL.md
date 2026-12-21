@@ -1,6 +1,6 @@
 ---
 name: taskflow
-description: Coordinate a larger feature as a graph of small reviewable tasks across the Pancake API and client repos. Plans contract-first, runs each task with an implementer agent in its own worktree and Rex tab, brings finished work to the user for review, gets an adversarial review from a second model, and lands one commit per task on a feature branch. Runs in Claude Code or pi; a preset picks the harness and model for implementers and reviewer. Use when the user asks for taskflow, to split a feature into tasks for agents, to run API and client work in parallel, or to continue an existing flow. Not for work that fits in one commit.
+description: Coordinate a larger feature as a graph of small reviewable tasks, across the Pancake API and client repos or inside a single repo. Plans contract-first when API and client are both involved, runs each task with an implementer agent in its own worktree and Rex tab, brings finished work to the user for review, gets an adversarial review from a second model, and lands one commit per task on a feature branch. Runs in Claude Code or pi; a preset picks the harness and model for implementers and reviewer. Use when the user asks for taskflow, to split a feature into tasks for agents, to run API and client work in parallel, to run a feature in one repo as parallel tasks, or to continue an existing flow. Not for work that fits in one commit.
 ---
 
 # taskflow: you are the coordinator
@@ -55,8 +55,8 @@ Your context has to last the whole flow, and everything but the conversation is 
 
 ## 1. Plan
 
-Read enough of both repos to plan against real code, including each repo's CLAUDE.md and the skills
-in its `.claude/skills`. Ask about product decisions you can't settle from the code.
+Read enough of the repos the feature touches to plan against real code, including each repo's CLAUDE.md and
+the skills in its `.claude/skills`. Ask about product decisions you can't settle from the code.
 
 Write a plan as JSON (format in `references/plan.md`), then `peanut taskflow plan import PLAN.json`, with `--preset NAME` if the user chose one.
 
@@ -65,6 +65,14 @@ Write a plan as JSON (format in `references/plan.md`), then `peanut taskflow pla
   that return 501. API logic and client tasks both depend on it, not on each other. Finish with an
   `integration` task that runs both against each other. The user does that task themselves (step 2), so
   write its spec as a checklist for a person: what to run, what to look at, what would count as broken.
+- **A flow in one repo has no cross-repo contract.** When every task is in a repo that exports no spec (peanut),
+  a first task that fixes the shapes the others build on (shared types, interfaces, storage or wire formats) may
+  still be `contract`: it gets the contract review, and the others depend on it. There `contract` is only a label:
+  integrate lands it like any task, with no spec export, no SDK to regenerate and nothing going stale, so skip
+  the contract steps in step 2. If those shapes have to change later, plan an ordinary follow-up task. Don't
+  invent a contract task where nothing is shared: plain `logic` tasks are fine.
+  Add an `integration` task only if a person has to run the finished branch to know it works; with one repo
+  there is one checkout to run, not two.
 - **One category per task.** If it needs two, split it. Each task must leave its branch working and
   make sense as one commit.
 - **Aim for diffs a person can review in about 15 minutes.** Generated code doesn't count.
@@ -83,7 +91,7 @@ tasks between start and the user's acceptance, since the user's review is the bo
 **The integration task is the user's. Never `start` it** (`start` refuses): running both apps together is slow
 for an implementer, and the user checks the result anyway. It stays in the graph. When it becomes READY, hand it
 over instead of dispatching it: show the user its spec (`peanut taskflow spec REF`), tell them to check
-out `feat/FLOW` in each repo, and say it is waiting on them. They record the result from any terminal with
+out `feat/FLOW` in each repo the flow touched, and say it is waiting on them. They record the result from any terminal with
 `peanut taskflow verify REF pass`, or `verify REF fail what broke`, and `wait` wakes you with it. If they tell
 you the result here instead, run `verify` yourself with their words as the note.
 
@@ -195,5 +203,5 @@ the commit still landed: fix the cause and run `peanut taskflow cleanup REF`. Ca
 `cleanup`. Then start whatever became READY.
 
 When the flow is done, summarize the commits per repo. **Don't push or open PRs unless the user asks.**
-These repos squash-merge PRs, so for a large flow suggest stacked PRs. The contract has to reach the
+The Pancake repos squash-merge PRs, so for a large flow suggest stacked PRs. A contract has to reach the
 API's deployed dev environment before client CI can generate the SDK it needs.

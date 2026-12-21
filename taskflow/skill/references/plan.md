@@ -34,8 +34,9 @@
 - `id`: what the task is for plus a number, because the user types it: `contract-1`, `api-1`, `client-1`,
   `integration-1`. Contract and integration tasks use those names whatever their repo; every other task uses
   its repo's name. Number in the order you expect them to run, and never reuse an ID within a flow
-- `repo`: `api` or `client`
-- `category`: `contract`, `migration`, `logic`, `ui`, `mechanical`, `integration`
+- `repo`: a repo from taskflow's config: `api`, `client` or `peanut`. Import lists them if you name another
+- `category`: `contract`, `migration`, `logic`, `ui`, `mechanical`, `integration`. Outside `api`, `contract`
+  is only a label for the review: nothing is exported
 - `complexity`: `low`, `medium`, `high`. `mechanical` + `high` is refused: split it
 - `sections`: anything else the task needs, such as a wire shape, rules or a list of call sites. Each has a
   `title` and any of `text`, `code` (a list of lines) and `items`

@@ -412,3 +412,16 @@ test('drop goes back to the accepted commit and its triage, with no implementer 
   f.ok(['integrate', 'f/A1', '--file', '-'], 'feat: a');
   assert.equal(f.sh(join(f.root, 'api'), 'git show feat/f:a'), 'one');
 });
+
+test('a contract task integrates without a snapshot in a repo that exports no contract', () => {
+  const f = setup();
+  f.ok(f.plan([{ id: 'C1', repo: 'client', category: 'contract' }, { id: 'B1', repo: 'client', category: 'logic', deps: ['C1'] }]));
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/C1']);
+  f.work('client', 'C1', 'echo one > a');
+  f.land('C1');
+  assert.equal(f.status('C1').status, 'integrated');
+  f.ok(['start', 'f/B1']);
+  assert.equal(f.status('B1').stale, false);
+  assert.equal(f.sh(join(f.root, 'client'), 'git show feat/f:a'), 'one');
+});
