@@ -85,7 +85,7 @@ that the specs are open in the browser. Then stop and wait for approval.
 
 ## 2. Dispatch
 
-`peanut taskflow start REF` for READY tasks, in the background because setup is slow. Keep at most three
+`peanut taskflow start REF` for READY tasks, in the background because setup is slow. Keep at most four
 tasks between start and the user's acceptance, since the user's review is the bottleneck.
 
 **The integration task is the user's. Never `start` it** (`start` refuses): running both apps together is slow
