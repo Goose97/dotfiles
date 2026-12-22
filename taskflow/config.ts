@@ -1,11 +1,11 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { Api, UserConfig } from '../src/load.ts';
+import type { Api, UserConfig } from '../../workspace/pancake-work/pancake-work-skills/plugins/taskflow/src/load.ts';
 
 const work = join(homedir(), 'workspace/pancake-work');
 const reviewMap = `${work}/pancake-work-skills/plugins/review-map`;
 
-/** My taskflow. install.sh links it to ~/.config/taskflow/config.ts. */
+/** My taskflow (pancake-work-skills/plugins/taskflow), linked from ~/.config/taskflow/config.ts. */
 export default (tf: Api): UserConfig => ({
   use: [tf.kits.rex()],
 
