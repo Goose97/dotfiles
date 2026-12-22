@@ -52,8 +52,8 @@ export default (tf: Api): UserConfig => ({
   },
   routing: { tiers: { low: ['sonnet', 'helium'], medium: ['opus', 'neon'], high: ['opus', 'neon'] } },
   presets: {
-    opus: {
-      coordinator: 'claude',
+    // A strong model for every task, however small, and Gemini to review.
+    strong: {
       implementer: { harness: 'claude', model: 'claude-opus-5-6' },
       reviewer: { harness: 'pi', model: 'antigravity/gemini-4-neon' },
       checker: { harness: 'claude', model: 'claude-opus-5-5' },
