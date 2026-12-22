@@ -37,6 +37,8 @@ export type Config = {
   /** Defaults to the reviewer's. */
   checker?: { timeoutMinutes: number };
   maxReviewRounds: number;
+  /** Mute the flow's Rex tabs except while they wait on the user (quiet.ts). On unless this is false. */
+  quietTabs?: boolean;
   port: number;
   repos: Record<string, RepoConfig>;
 };

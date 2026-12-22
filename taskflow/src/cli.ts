@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { choosePreset, currentHarness, flowDir, loadConfig, stateDir, taskDir } from './config.ts';
 import { LEVELS, type Level } from './matrix.ts';
 import * as ops from './ops.ts';
+import * as quiet from './quiet.ts';
 import { startUi } from './server.ts';
 import { event, importPlan, move, open, type Plan, type Task, task, tasks, tx, withLock } from './store.ts';
 
@@ -18,6 +19,8 @@ Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. 
             ls [FLOW] [--json]               every flow and its tasks, and the user's notes
             show REF [--json]                a task's commits, tab, files and findings; --json: every field
             note FLOW|REF TEXT               record a decision the user made in conversation
+            needs-user FLOW TEXT             you are stopping for the user, for something no task's state shows:
+                                             your tab notifies them at the end of this turn. Run it last
 Implement   start REF...                     worktree, setup, contract, Rex tab (slow: run in background)
             wait FLOW [--since N] [--minutes 30]   until a task is reported or blocked, or an integration is verified
             message REF TEXT                 tell a running or blocked implementer something
@@ -70,10 +73,24 @@ const body = () => {
   return need(readFileSync(f === '-' ? 0 : f, 'utf8'), 'text in --file');
 };
 
+/** Commands with which the coordinator acts on what the user told it, which settles a needs-user. */
+const ANSWERS = ['note', 'message', 'plan', 'accept', 'takeover', 'cancel', 'drop', 'triage', 'integrate', 'resume'];
+
 async function main(): Promise<void> {
   if (!cmd || o.help || cmd === 'help') return console.log(HELP);
   const c = loadConfig();
   const db = open();
+  /** The flow whose `wait` returned: its coordinator starts a new turn. */
+  let turnOver: string | undefined;
+  try { return await command(); } finally {
+    // Whatever the command did to the flow, the tabs follow. Trouble here must not turn the command into a failure.
+    try {
+      if (ANSWERS.includes(cmd)) quiet.answered(db);
+      quiet.sync(db, c, turnOver);
+    } catch (e) { console.error(`taskflow: tabs not updated: ${(e as Error).message}`); }
+  }
+
+  async function command(): Promise<void> {
   const t = () => task(db, need(args[0], 'FLOW/TASK'));
   const done = (r: string) => console.log(`${r}: ${task(db, r).status}`);
 
@@ -85,6 +102,7 @@ async function main(): Promise<void> {
         const preset = isNew || o.preset ? choosePreset(c, o.preset) : null;
         importPlan(db, plan, Object.keys(c.repos));
         if (preset) db.prepare('UPDATE flows SET preset = ? WHERE id = ?').run(preset, plan.flow);
+        quiet.coordinatorIsHere(db, c, plan.flow);
         mkdirSync(flowDir(plan.flow), { recursive: true });
         ops.writeSpecs(plan);
         return printFlow(plan.flow);
@@ -94,6 +112,7 @@ async function main(): Promise<void> {
       const quote = need(o.quote, '--quote');
       const drafts = tasks(db, flow).filter((x) => x.status === 'draft');
       if (!drafts.length) throw new Error('no draft tasks');
+      quiet.coordinatorIsHere(db, c, flow);
       event(db, flow, null, 'plan_approved', quote);
       for (const d of drafts) move(db, d, 'planned', 'plan approved');
       return printFlow(flow);
@@ -118,17 +137,30 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ ...x, dir: taskDir(x.flow, x.id), findings: ops.findingsOf(db, x) }, null, 2));
       return;
     }
+    case 'needs-user': {
+      const flow = need(args[0], 'FLOW');
+      const said = quiet.needsUser(db, flow, need(args.slice(1).join(' '), 'TEXT'));
+      quiet.coordinatorIsHere(db, c, flow);
+      return console.log(said);
+    }
     case 'note': return console.log(ops.note(db, need(args[0], 'FLOW or FLOW/TASK'), need(args.slice(1).join(' '), 'TEXT')));
     case 'check': return console.log(ops.check(db, c, t()));
     case 'start': {
       let failed = false;
       for (const r of args) {
-        try { await ops.start(db, c, task(db, r)); done(r); } catch (e) { failed = true; console.error(`${r}: ${(e as Error).message}`); }
+        try { const x = task(db, r); quiet.coordinatorIsHere(db, c, x.flow); await ops.start(db, c, x); done(r); } catch (e) { failed = true; console.error(`${r}: ${(e as Error).message}`); }
       }
       if (failed) process.exitCode = 1;
       return;
     }
-    case 'wait': return console.log(await ops.wait(db, need(args[0], 'FLOW'), Number(o.since ?? 0), Number(o.minutes ?? 30)));
+    case 'wait': {
+      const flow = need(args[0], 'FLOW');
+      tasks(db, flow);
+      quiet.coordinatorIsHere(db, c, flow);
+      console.log(await ops.wait(db, flow, Number(o.since ?? 0), Number(o.minutes ?? 30)));
+      turnOver = flow;
+      return;
+    }
     case 'message': ops.message(db, c, t(), need(args.slice(1).join(' '), 'TEXT')); return;
     case 'resume': {
       const x = t();
@@ -168,7 +200,7 @@ async function main(): Promise<void> {
     case 'review': return console.log(ops.openReview(db, c, t()));
     case 'accept': ops.accept(db, t(), need(o.quote, '--quote')); return done(args[0]);
     case 'changes': ops.changes(db, c, t(), body()); return done(args[0]);
-    case 'takeover': ops.takeover(db, t()); return done(args[0]);
+    case 'takeover': ops.takeover(db, c, t()); return done(args[0]);
     case 'drop': return console.log(ops.drop(db, t(), need(o.quote, '--quote')));
     case 'ai-review': {
       const found = await ops.aiReview(db, c, t());
@@ -203,6 +235,7 @@ async function main(): Promise<void> {
     case 'ui': return o.detach ? detachUi(argv.filter((a) => a !== '--detach')) : startUi(db, c, Number(o.port ?? c.port), args[0], o.open);
     default: throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
   }
+  }
 
   /** The same meaning as in the UI. styleText leaves the color out when the output isn't a terminal. */
   function color(x: Task): 'red' | 'yellow' | 'green' | 'gray' | 'blue' {
@@ -221,6 +254,8 @@ async function main(): Promise<void> {
       console.log(`  ${x.id.padEnd(14)} ${styleText(color(x), x.status.padEnd(12))} ${x.repo.padEnd(7)} ${`${x.category}/${x.actual_complexity ?? x.complexity}`.padEnd(19)} ${x.title}${x.deps.length ? `  ← ${x.deps.join(', ')}` : ''} ${flags}`);
     }
     const notes = ops.notes(flow);
+    const waiting = quiet.needs(db, flow).filter((n) => n.key !== quiet.FINISHED);
+    if (waiting.length) console.log(`  waiting on you: ${waiting.map((n) => n.text).join('; ')}`);
     if (notes) console.log(`  notes:\n${notes.replace(/^/gm, '    ')}`);
   }
 }

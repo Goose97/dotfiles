@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { type Config, flowDir, type Harness, type Preset, ROOT, taskDir } from './config.ts';
 import { type Level, LEVELS, reviewFor } from './matrix.ts';
+import { muteTab } from './quiet.ts';
 import { git, logged, run, tryGit } from './sh.ts';
 import { event, type Finding, type Item, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
 
@@ -245,6 +246,8 @@ export function launch(db: DatabaseSync, c: Config, t: Task, message?: string | 
   const window = JSON.parse(run('rex', ['block', 'inspect', block, '--json'])).block.window_id as string;
   db.prepare('UPDATE tasks SET session_id = ?, block_id = ?, window_id = ?, harness = ?, model = ? WHERE flow = ? AND id = ?').run(session, block, window, harness, model, t.flow, t.id);
   event(db, t.flow, t.id, 'tab_opened', block);
+  // An implementer's turn ends are for the coordinator. A tab opened with no message is one the human asked for.
+  if (prompt !== null) muteTab(c, window, true);
 }
 
 function tell(db: DatabaseSync, c: Config, t: Task, message: string): void {
@@ -276,6 +279,7 @@ export function changes(db: DatabaseSync, c: Config, t: Task, text: string): voi
   else if (['inbox', 'approved'].includes(t.status)) event(db, t.flow, t.id, 'human_changes');
   move(db, t, 'running', `feedback ${n}`);
   tidy(t, () => closeReview(db, t));
+  if (tabAlive(t.block_id)) muteTab(c, t.window_id, true); // the human may have been reviewing there
   tell(db, c, t, `Run \`${CLI} feedback ${ref(t)}\`, address it, commit, and report again with \`${CLI} report ${ref(t)} --file -\`.`);
 }
 
@@ -378,6 +382,7 @@ export function openReview(db: DatabaseSync, c: Config, t: Task): string {
     launch(db, c, t, null);
     t = task(db, ref(t));
   }
+  muteTab(c, t.window_id, false); // the human works here now, and may ask the implementer things
   if (!isOpen(db, t, 'review_editor_opened')) {
     const out = JSON.parse(implementerTab(t).call('session.new_split', { anchor_id: t.block_id, direction: 'horizontal', side: 'before', ratio: 2 / 3, focus: false,
       layout: pane(t, 'nvim', 'nvim', `+PrReview ${unreviewedFrom(t)}..${t.head_sha}`) }));
@@ -495,9 +500,10 @@ export function drop(db: DatabaseSync, t: Task, quote: string): string {
   return `${ref(t)}: back at ${t.accepted_sha.slice(0, 10)}, in round ${t.round} triage${left.length ? `; triage again with the user's words:\n${left.map((f) => `#${f.n} ${f.status} [${f.severity}] ${f.summary}`).join('\n')}` : '; approve it'}`;
 }
 
-export function takeover(db: DatabaseSync, t: Task): void {
+export function takeover(db: DatabaseSync, c: Config, t: Task): void {
   event(db, t.flow, t.id, 'takeover');
   move(db, t, 'running', 'human takeover');
+  if (tabAlive(t.block_id)) muteTab(c, t.window_id, false);
   // nvim stays: the human is about to work in this tab.
   tidy(t, () => closeMap(db, t));
 }

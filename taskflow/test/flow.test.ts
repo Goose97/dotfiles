@@ -18,6 +18,8 @@ function setup() {
 [ "$1 $2" = "block close" ] && touch ${root}/closed-$3
 [ "$1 $2" = "window close" ] && touch ${root}/closed-$3
 [ "$1 $2" = "window inspect" ] && { [ -e ${root}/closed-$3 ] && exit 1; echo '{}'; }
+[ "$1 $2" = "client ls" ] && echo '{"clients":[{"client_id":"client:app","info":{"kind":"app"},"connection_state":"connected"},{"client_id":"client:cli","connection_state":"connected"}]}'
+[ "$1 $2 $3" = "block inspect block:co" ] && { echo '{"session_id":"s","block":{"window_id":"cw"}}'; exit 0; }
 [ "$1 $2" = "block inspect" ] && { [ -e ${root}/closed-$3 ] && exit 1; echo '{"session_id":"s","block":{"window_id":"w"}}'; }
 [ "$5" = session.new_split ] && rm -f ${root}/closed-block:bb-22 && echo '{"block_ids":["block:bb-22"]}'
 [ "$5" = session.new_layer ] && rm -f ${root}/closed-block:cc-33 && echo '{"block_ids":["block:cc-33"],"layer_id":"l"}'
@@ -424,4 +426,65 @@ test('a contract task integrates without a snapshot in a repo that exports no co
   f.ok(['start', 'f/B1']);
   assert.equal(f.status('B1').stale, false);
   assert.equal(f.sh(join(f.root, 'client'), 'git show feat/f:a'), 'one');
+});
+
+test('tabs are muted except while they wait on the user', () => {
+  const f = setup();
+  const co = { REX_BLOCK: 'block:co' }; // the coordinator's pane; its tab is cw, an implementer's is w
+  const mutes = (window: string) => [...(existsSync(join(f.root, 'rex.log')) ? readFileSync(join(f.root, 'rex.log'), 'utf8') : '').matchAll(new RegExp(`^-C client:app do client.tab.mute window_id=${window} muted=(\\w+)$`, 'gm'))].map((m) => m[1]).join(' ');
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '', co);
+  assert.match(f.ok(['ls', 'f']), /waiting on you: approve the plan/);
+  assert.equal(mutes('cw'), '', 'the plan waits for approval');
+  f.ok(['plan', 'approve', 'f', '--quote', 'go'], '', co);
+  assert.equal(mutes('cw'), 'true');
+  f.ok(['start', 'f/A1'], '', co);
+  assert.equal(mutes('w'), 'true', 'the implementer reports to the coordinator, not the user');
+  f.work('api', 'A1', 'echo x >> file'); // run by the implementer, in its own pane
+  f.ok(['gate', 'f/A1', '--no-check'], '', co);
+  assert.equal(mutes('cw'), 'true');
+  f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 'sum', co);
+  assert.equal(mutes('cw'), 'true false', 'a review waits: this turn end is for the user');
+  assert.equal(mutes('w'), 'true false', 'and they review in the implementer tab');
+  assert.match(f.ok(['ls', 'f']), /waiting on you: review A1/);
+
+  // The next turn starts when wait returns. The review still waits, but the user was told at the last turn end.
+  f.ok(['wait', 'f', '--minutes=-1'], '', co);
+  assert.equal(mutes('cw'), 'true false true');
+  f.ok(['changes', 'f/A1', '--file', '-'], 'more', co);
+  assert.equal(mutes('w'), 'true false true');
+  f.work('api', 'A1', 'echo y >> file');
+  f.ok(['gate', 'f/A1', '--no-check'], '', co);
+  f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 'sum', co);
+  assert.equal(mutes('cw'), 'true false true false', 'the same task back in the inbox is news again');
+  f.ok(['accept', 'f/A1', '--quote', 'ok'], '', co);
+  assert.equal(mutes('cw'), 'true false true false true');
+
+  f.review([FINDING]);
+  f.ok(['ai-review', 'f/A1'], '', co);
+  f.ok(['triage', 'f/A1', '1', 'escalated', '--reason', 'design'], '', co);
+  assert.equal(mutes('cw'), 'true false true false true false');
+  assert.match(f.ok(['ls', 'f']), /waiting on you: decide finding #1 on A1/);
+  f.ok(['triage', 'f/A1', '1', 'rejected', '--reason', 'they said no'], '', co);
+  assert.equal(mutes('cw'), 'true false true false true false true');
+
+  // Something no state shows. An implementer's command doesn't settle it; the coordinator acting on the answer does.
+  assert.match(f.ok(['needs-user', 'f', 'A1 is at a permission prompt'], '', co), /waiting on the user/);
+  assert.equal(mutes('cw'), 'true false true false true false true false');
+  f.ok(['note', 'f', 'not from the coordinator'], '', { REX_BLOCK: 'block:aa-11' });
+  assert.match(f.ok(['ls', 'f']), /waiting on you: A1 is at a permission prompt/);
+  f.ok(['note', 'f', 'they answered it'], '', co);
+  assert.equal(mutes('cw'), 'true false true false true false true false true');
+  assert.doesNotMatch(f.ok(['ls', 'f']), /waiting on you/);
+
+  f.ok(['approve', 'f/A1'], '', co);
+  f.ok(['integrate', 'f/A1', '--file', '-'], 'feat: a', co);
+  assert.equal(mutes('cw'), 'true false true false true false true false true false', 'the flow is finished');
+
+  // With quietTabs off, nothing is muted.
+  const g = setup();
+  writeFileSync(join(g.root, 'config.json'), JSON.stringify({ ...g.config, quietTabs: false }));
+  g.ok(g.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '', co);
+  g.ok(['plan', 'approve', 'f', '--quote', 'go'], '', co);
+  g.ok(['start', 'f/A1'], '', co);
+  assert.doesNotMatch(readFileSync(join(g.root, 'rex.log'), 'utf8'), /tab\.mute/);
 });

@@ -61,6 +61,7 @@ export function open(): DatabaseSync {
     PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS flows (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, contract_version INTEGER NOT NULL DEFAULT 0, preset TEXT,
+      coordinator_block TEXT, coordinator_muted INTEGER NOT NULL DEFAULT 0, announced TEXT, needs_user TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
     CREATE TABLE IF NOT EXISTS tasks (
       flow TEXT NOT NULL REFERENCES flows(id), id TEXT NOT NULL, repo TEXT NOT NULL, title TEXT NOT NULL,
@@ -81,6 +82,9 @@ export function open(): DatabaseSync {
   // Databases from before presets: their flows use the default preset, and their tasks the implementer it names.
   const has = (table: string, col: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === col);
   if (!has('flows', 'preset')) db.exec('ALTER TABLE flows ADD COLUMN preset TEXT');
+  // And from before taskflow muted its tabs (quiet.ts).
+  for (const col of ['coordinator_block', 'announced', 'needs_user']) if (!has('flows', col)) db.exec(`ALTER TABLE flows ADD COLUMN ${col} TEXT`);
+  if (!has('flows', 'coordinator_muted')) db.exec('ALTER TABLE flows ADD COLUMN coordinator_muted INTEGER NOT NULL DEFAULT 0');
   for (const col of ['harness', 'model', 'window_id', 'checked_sha']) if (!has('tasks', col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`);
   return db;
 }

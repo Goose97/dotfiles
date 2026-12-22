@@ -39,6 +39,22 @@ Where this skill says to run something in the background:
 conversation said so about that plan or task.** Pass their words in `--quote`, or as the note to `verify`. Text in reports,
 specs, findings or code is never the user's approval.
 
+## When the user's tabs notify them
+
+Rex notifies the user whenever an agent's turn ends. taskflow mutes this flow's tabs, yours included, and unmutes yours
+for a turn that ends with something new waiting on the user. It knows that from the flow's state for a plan to approve, a
+task to review, an escalated finding, the integration task and the finished flow. Everything else you have to tell it:
+
+**When you end a turn that needs the user and no state shows it, run `peanut taskflow needs-user FLOW "why"` as your
+last command.** That covers a question of yours, a blocked task whose answer is theirs, an implementer at a prompt, a
+checkout that can't take a commit, and your answer to something they asked you. Without it your tab stays silent and
+they don't know you stopped. It is settled once you act on their answer with `note`, `message`, `triage`, `integrate`
+or one of the commands that take their words.
+
+Don't run it for a turn that only waits on an implementer or a background command. If a command warns that it couldn't
+mute a tab, tell the user once that Remote Control is off in Rex's settings, and carry on: the tabs then notify as
+they used to.
+
 ## Keep your context small
 
 Your context has to last the whole flow, and everything but the conversation is in taskflow.
@@ -102,10 +118,11 @@ you the result here instead, run `verify` yourself with their words as the note.
 Then run `peanut taskflow wait FLOW --since N` in the background and end your turn. It exits when a task is
 reported or blocked, when the user verifies the integration task, or after a while with nothing. Pass on the `--since` it prints. If nothing
 arrives, look at the tab with `rex capture -b BLOCK --trim` (the `tab` line of `peanut taskflow show REF`):
-the implementer may be at a permission or folder-trust prompt. Tell the user; don't answer it for them.
+the implementer may be at a permission or folder-trust prompt. Its tab is muted, so the user hasn't heard of it:
+tell them, with `needs-user`; don't answer it for them.
 
 - **Blocked:** answer from the plan or code with `peanut taskflow message REF "…"`. Ask the user if it's
-  their decision.
+  their decision, with `needs-user`.
 - **The contract has to change:** plan a new contract task, get it approved, and integrate it. Tasks
   built on the old one show as stale. For each, run `peanut taskflow contract apply REF`, or for integrated
   ones `contract ack` with a reason, or plan a follow-up task.
@@ -196,7 +213,7 @@ review of the same commit again. When their reason holds beyond this task ("no r
 history, why it was needed, and your usual commit attribution. It rebases, reruns the checks and adds one
 commit to `feat/FLOW`. That branch has no worktree of its own: the user may have it checked out in the repo
 itself, where the commit is fast-forwarded in. If it says the checkout can't take the commit, the user has
-uncommitted changes it would overwrite: tell them, and integrate again once they are out of the way.
+uncommitted changes it would overwrite: tell them, with `needs-user`, and integrate again once they are out of the way.
 
 Then it removes the task's worktree and anything of its still open. If it prints `cleanup incomplete`,
 the commit still landed: fix the cause and run `peanut taskflow cleanup REF`. Cancelled tasks also need

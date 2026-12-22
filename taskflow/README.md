@@ -37,6 +37,12 @@ background commands, so `pi/taskflow.ts` (an extension `install.sh` links into `
 `taskflow_background` tool: it runs `peanut taskflow …` and wakes the coordinator with the output when it exits, so I can
 talk to it while it waits. The tool only switches on once the taskflow skill loads. The UI starts with `--detach` there.
 
+Rex notifies whenever an agent's turn ends, which in a flow is mostly agents handing work to each other. So taskflow
+mutes the tabs it runs in, the coordinator's and each implementer's, and unmutes one only while it waits on me: a plan
+to approve, a task to review, an escalated finding, the integration task, or something the coordinator flags with
+`needs-user`. `ls` shows what is waiting. This needs Remote Control on in Rex's settings (General); without it the tabs
+notify as before. `"quietTabs": false` in `config/config.json` turns it off.
+
 | Where | What |
 |---|---|
 | `skill/` | Coordinator, implementer and reviewer instructions. `install.sh` links it into `~/.claude/skills` and `~/.agents/skills` (pi) |
