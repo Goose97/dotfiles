@@ -47,8 +47,18 @@ local function send_to_flutter(key)
   end
 end
 
--- Opens a floating "flutter" pane in the focused pane's directory and runs the
--- app there. If one already exists, shows it instead of starting a second run.
+-- Run in the client checkout matching the current one (api checkout or worktree ->
+-- client), else the main client clone: only the client has the desktop/mobile tasks
+local flutter_script = [==[
+dir=$(git rev-parse --show-toplevel 2>/dev/null)
+dir=${dir/pancake-work-api/pancake-work-client}
+[[ $dir == */pancake-work-client* && -d $dir ]] || dir=$HOME/workspace/pancake-work/pancake-work-client
+cd $dir && print -r -- "$PWD \$ mise run $1 $2" && mise run $1 $2
+exec zsh -l
+]==]
+
+-- Opens a floating "flutter" pane and runs the app from the client checkout.
+-- If one already exists, shows it instead of starting a second run.
 rex.action{
   name  = "flutter_run",
   title = "Flutter: Run App",
@@ -81,7 +91,7 @@ rex.action{
           cwd     = cwd,
           shell   = "none",
           -- Interactive login zsh so mise is activated; stays a shell after the run ends
-          command = { "/bin/zsh", "-lic", "mise run " .. target .. " " .. server .. "; exec zsh -l" },
+          command = { "/bin/zsh", "-lic", flutter_script, "flutter_run", target, server },
         },
       } },
     }
