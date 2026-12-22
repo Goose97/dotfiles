@@ -7,6 +7,13 @@ import { folders, jsonl } from './logs.ts';
 const root = () => process.env.TASKFLOW_PI_LOGS ?? join(homedir(), '.pi/agent/sessions');
 
 export const pi: Adapter = {
+  title: 'pi',
+  guide: `Your bash tool waits for every command. Where the skill says to run something in the background, use the
+\`taskflow_background\` tool, with the arguments after \`taskflow\`. It returns at once, and the command's output arrives later as
+a message that wakes you, so end your turn there. Start the UI with bash and \`--detach\` added instead: it never exits.
+
+If that tool is missing (\`install.sh\` adds it), run \`start\`, \`gate\`, \`check\` and \`ai-review\` in the foreground, run \`wait\` in the
+foreground with \`--minutes 10\` and wait again after acting on it, and tell the user that Esc stops the wait.`,
   isHere: () => process.env.PI_CODING_AGENT === 'true',
   implement: ({ model, name, session, worktree, prompt }) => {
     // --session-id both creates and resumes. --no-approve skips the trust prompt a new worktree would get for project
@@ -14,9 +21,6 @@ export const pi: Adapter = {
     const skills = ['.claude/skills', '.agents/skills'].filter((d) => existsSync(join(worktree, d))).flatMap((d) => ['--skill', d]);
     return ['pi', '--model', model, '--name', name, '--session-id', session, '--no-approve', ...skills, ...(prompt === null ? [] : ['--', prompt])];
   },
-  // pi has review-map as a package. --no-approve ignores the repo's own pi files, so pi doesn't ask to trust a new
-  // directory for every task.
-  reviewMap: ({ model, name, request }) => ['pi', '--no-approve', '--model', model, '--name', name, '--', `/skill:review-map ${request}`],
   ask: ({ model, files, instructions, sessions }) => ({
     argv: ['pi', '-p', '--session-dir', sessions, '--no-skills', '--no-mcp', '--no-approve', '--model', model, '--tools', 'read,grep,find,ls', ...files.map((f) => `@${f.path}`), instructions],
   }),

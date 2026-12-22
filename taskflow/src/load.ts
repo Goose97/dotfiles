@@ -3,11 +3,11 @@ import { pathToFileURL } from 'node:url';
 import { type Config, configFile, expand, validate } from './config.ts';
 import { defaults } from './defaults.ts';
 import { type Hooks, install, sh } from './hooks.ts';
-import { rexKit } from './kits/rex.ts';
+import { float, rexKit, split } from './kits/rex.ts';
 import { dartFormat, pancakeApi, pancakeClient } from './recipes/pancake.ts';
 
 /** What a config file gets: `export default (tf) => ({ use: [tf.kits.rex()], repos: { ... } })`. */
-export const api = { kits: { rex: rexKit }, recipes: { pancakeApi, pancakeClient, dartFormat }, sh };
+export const api = { kits: { rex: rexKit }, rex: { split, float }, recipes: { pancakeApi, pancakeClient, dartFormat }, sh };
 export type Api = typeof api;
 
 type Deep<T> = T extends (...a: any[]) => any ? T : T extends unknown[] ? T : T extends object ? { [K in keyof T]?: Deep<T[K]> | null } : T;
@@ -24,7 +24,7 @@ export function merge(base: unknown, mine: unknown): unknown {
   return out;
 }
 
-const KEYS = [...Object.keys(defaults), 'reviewMapPlugin'];
+const KEYS = [...Object.keys(defaults), 'reviewCommands'];
 
 /** Reads the user's config file over the defaults, and installs its hooks. */
 export async function loadConfig(): Promise<Config> {
@@ -34,15 +34,14 @@ export async function loadConfig(): Promise<Config> {
   if (typeof make !== 'function') throw new Error(`${file} must export a default function: export default (tf) => ({ repos: { ... } })`);
   const mine = await make(api);
   if (!plain(mine)) throw new Error(`${file} must return an object`);
-  const { name, use = [rexKit()], actions, on, ...settings } = mine as Hooks & Record<string, unknown>;
+  const { name, guide, use = [rexKit()], actions, on, ...settings } = mine as Hooks & Record<string, unknown>;
   const unknown = Object.keys(settings).filter((k) => !KEYS.includes(k));
-  if (unknown.length) throw new Error(`config: unknown ${unknown.join(', ')} (${['use', 'actions', 'on', ...KEYS].join(', ')})`);
+  if (unknown.length) throw new Error(`config: unknown ${unknown.join(', ')} (${['use', 'actions', 'on', 'guide', ...KEYS].join(', ')})`);
   const c = copy(merge(defaults, settings)) as Config;
   validate(c);
   c.worktreeRoot = expand(c.worktreeRoot);
   for (const r of Object.values(c.repos)) r.path = expand(r.path);
-  if (c.reviewMapPlugin) c.reviewMapPlugin = expand(c.reviewMapPlugin);
-  install({ name, use, actions, on });
+  install({ name, guide, use, actions, on });
   return c;
 }
 

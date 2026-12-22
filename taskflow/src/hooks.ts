@@ -25,17 +25,20 @@ export type Actions = {
   /** Types a message into a running implementer, and submits it. */
   'implementer.send': (x: { task: Task; tab: Handle; text: string }) => void;
   'implementer.alive': (x: { tab: Handle }) => boolean;
+  /** What its screen shows, as text. */
+  'implementer.peek': (x: { tab: Handle }) => string;
   /** Closes the implementer and whatever else is open in its tab. It may be closed already. */
   'implementer.close': (x: { task: Task; tab: Handle; coordinator: Handle | null }) => void;
-  /** Shows the human the diff `range` next to the implementer. `current` is the pane that already does, if it is open. */
+  /** For panes that review.open and the review commands made. */
+  'pane.alive': (x: { pane: Handle }) => boolean;
+  'pane.close': (x: { pane: Handle }) => void;
+  /**
+   * Optional: shows the human the diff `range`, in the worktree `task.worktree`. `current` is the pane that already does, if it
+   * is open. Without this, taskflow tells them the git command.
+   */
   'review.open': (x: { task: Task; label: string; tab: Handle; range: string; current: Handle | null }) => Opened;
-  /** Runs review-map, whose command line is `argv`, for the same tab. */
-  'map.open': (x: { task: Task; label: string; tab: Handle; argv: string[]; current: Handle | null }) => Opened;
-  /** For panes from review.open and map.open. */
-  'review.alive': (x: { pane: Handle }) => boolean;
-  'review.close': (x: { pane: Handle }) => void;
 };
-/** `where` tells the human how to find it. */
+/** `where` tells the human how to find it: "in the tab X, on the left". */
 export type Opened = { pane: Handle; where: string };
 
 type OfTask = { task: Task; detail: string };
@@ -67,6 +70,8 @@ export type Events = {
 type Handler<E> = (e: E) => void | Promise<void>;
 export type Kit = {
   name?: string;
+  /** For the coordinator, in markdown: what it has to know about running here. `taskflow guide` prints it. */
+  guide?: string;
   actions?: Partial<Actions>;
   on?: { [K in keyof Events]?: Handler<Events[K]> };
 };
@@ -74,9 +79,11 @@ export type Kit = {
 export type Hooks = Kit & { use?: Kit[] };
 
 const ACTIONS: Record<keyof Actions, true> = {
-  'coordinator.here': true, 'implementer.open': true, 'implementer.send': true, 'implementer.alive': true, 'implementer.close': true,
-  'review.open': true, 'map.open': true, 'review.alive': true, 'review.close': true,
+  'coordinator.here': true, 'implementer.open': true, 'implementer.send': true, 'implementer.alive': true, 'implementer.peek': true, 'implementer.close': true,
+  'pane.alive': true, 'pane.close': true, 'review.open': true,
 };
+/** How each person reviews is up to them, so no kit has to say. */
+const OPTIONAL: string[] = ['review.open' satisfies keyof Actions];
 const EVENTS: Record<keyof Events, true> = {
   'flow.created': true, 'flow.finished': true, 'plan.approved': true, 'user.needed': true, 'coordinator.quiet': true, 'coordinator.moved': true,
   'task.started': true, 'task.blocked': true, 'task.reported': true, 'task.gated': true, 'task.submitted': true, 'task.sentBack': true,
@@ -94,12 +101,14 @@ export function sh(parts: TemplateStringsArray, ...values: unknown[]): string {
 
 let actions: Partial<Actions> = {};
 let listeners: { from: string; on: NonNullable<Kit['on']> }[] = [];
+let texts: string[] = [];
 let queue: { name: keyof Events; data: any }[] = [];
 
 export function install(hooks: Hooks): void {
   const { use = [], ...own } = hooks;
   actions = {};
   listeners = [];
+  texts = [];
   for (const kit of [...use, own]) {
     const from = kit === own ? 'config' : `kit ${kit.name ?? '(unnamed)'}`;
     for (const [known, given, what] of [[ACTIONS, kit.actions, 'action'], [EVENTS, kit.on, 'event']] as const) {
@@ -109,11 +118,15 @@ export function install(hooks: Hooks): void {
       }
     }
     Object.assign(actions, kit.actions);
+    if (kit.guide) texts.push(kit.guide.trim());
     if (kit.on) listeners.push({ from, on: kit.on });
   }
-  const missing = Object.keys(ACTIONS).filter((a) => !(a in actions));
+  const missing = Object.keys(ACTIONS).filter((a) => !(a in actions) && !OPTIONAL.includes(a));
   if (missing.length) throw new Error(`config: nothing handles ${missing.join(', ')}; use a kit, such as tf.kits.rex()`);
 }
+
+export const handles = (name: keyof Actions) => name in actions;
+export const guides = () => texts;
 
 export function act<K extends keyof Actions>(name: K, ...args: Parameters<Actions[K]>): ReturnType<Actions[K]> {
   const f = actions[name] as ((...a: unknown[]) => unknown) | undefined;

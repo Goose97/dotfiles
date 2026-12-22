@@ -8,11 +8,11 @@ import { folders, jsonl } from './logs.ts';
 const root = () => process.env.TASKFLOW_CLAUDE_LOGS ?? join(homedir(), '.claude/projects');
 
 export const claude: Adapter = {
+  title: 'Claude Code',
+  guide: 'Where the skill says to run something in the background, run it as a background command, as written.',
   isHere: () => !!process.env.CLAUDECODE,
   implement: ({ model, name, session, resume, prompt }) =>
     ['claude', '--model', model, '--name', name, ...(resume ? ['--resume', session] : ['--session-id', session]), ...(prompt === null ? [] : ['--', prompt])],
-  // A plugin's skill is named after the plugin.
-  reviewMap: ({ model, name, request, plugin }) => ['claude', '--model', model, '--name', name, ...(plugin ? ['--plugin-dir', plugin] : []), '--', `/review-map:review-map ${request}`],
   ask: ({ model, files, instructions }) => ({
     argv: ['claude', '-p', '--model', model, '--no-session-persistence', '--strict-mcp-config', '--disable-slash-commands', '--tools', 'Read,Grep,Glob', '--output-format', 'json'],
     input: `${files.map((f) => `<file path="${f.path}">\n${f.text}\n</file>`).join('\n\n')}\n\n${instructions}`,

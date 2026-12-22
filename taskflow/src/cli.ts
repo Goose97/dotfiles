@@ -6,6 +6,7 @@ import { choosePreset, flowDir, type Preset, stateDir, taskDir } from './config.
 import { LEVELS, type Level } from './matrix.ts';
 import * as ops from './ops.ts';
 import * as quiet from './quiet.ts';
+import { guide } from './guide.ts';
 import { currentHarness } from './harness/index.ts';
 import { act, emit, emitTask, flush } from './hooks.ts';
 import { loadConfig } from './load.ts';
@@ -14,12 +15,12 @@ import { startUi } from './server.ts';
 import { type Group, GROUPS, table, taskStats } from './stats.ts';
 import { event, importPlan, move, open, type Plan, type Task, task, tasks, tx, withLock } from './store.ts';
 
-const HELP = `peanut taskflow: plan, dispatch, review and integrate agent tasks. REF is FLOW/TASK; "-" reads stdin.
+const HELP = `taskflow: plan, dispatch, review and integrate agent tasks. REF is FLOW/TASK; "-" reads stdin.
 
+Setup       guide                            how your harness, tabs and repos work here. Read it first
 Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. The preset says who implements and
                                              reviews: for a new flow, by default the one made for the harness running
                                              this; for an existing one, --preset changes it for tasks not started yet.
-                                             A new flow gets a Rex session of its name, and this tab moves there
             presets                          the presets in your config, the models and which tasks they get
             assign REF MODEL                 another implementer. A started task goes on in a new session, with the
                                              next changes or message
@@ -29,8 +30,9 @@ Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. 
             note FLOW|REF TEXT               record a decision the user made in conversation
             needs-user FLOW TEXT             you are stopping for the user, for something no task's state shows:
                                              your tab notifies them at the end of this turn. Run it last
-Implement   start REF...                     worktree, setup, contract, Rex tab (slow: run in background)
+Implement   start REF...                     worktree, setup, contract, tab (slow: run in background)
             wait FLOW [--since N] [--minutes 30]   until a task is reported or blocked, or an integration is verified
+            peek REF                         the end of what the implementer's screen shows
             message REF TEXT                 tell a running or blocked implementer something
             resume REF                       reopen a closed tab
 Worker      brief REF | spec REF | feedback REF   print instructions and spec, the spec, the latest feedback
@@ -42,8 +44,6 @@ Review      gate REF [--no-check]            run the checks; when they pass, che
                                              and a summary file; in triage, a status for each finding
             submit REF --complexity L --file F|- [--behavior-unchanged WHY]
             review REF                       reopen the review panes in the implementer's tab; submit opens them
-            review-map [REF] [--force]       the human wants pi's guided walkthrough; REF defaults to this worktree's
-                                             task. --force: even if it isn't waiting for review
             accept REF --quote TEXT          the human accepted it; closes its tab
             changes REF --file F|-           send it back
             takeover REF                     the human works in the tab
@@ -87,7 +87,13 @@ const body = () => {
 const ANSWERS = ['note', 'message', 'plan', 'accept', 'takeover', 'cancel', 'drop', 'triage', 'integrate', 'resume', 'assign'];
 
 async function main(): Promise<void> {
-  if (!cmd || o.help || cmd === 'help') return console.log(HELP);
+  if (!cmd || o.help || cmd === 'help') {
+    console.log(HELP);
+    // Help has to work before there is a config, and when it is broken.
+    const own = await loadConfig().then((c) => Object.entries(c.reviewCommands ?? {}), () => []);
+    if (own.length) console.log(`Your own    ${own.map(([name, x]) => `${`${name} [REF] [--force]`.padEnd(32)} ${x.help}`).join('\n            ')}`);
+    return;
+  }
   const c = await loadConfig();
   const db = open();
   /** The flow whose `wait` returned: its coordinator starts a new turn. */
@@ -138,6 +144,8 @@ async function main(): Promise<void> {
       if (o.json) return console.log(JSON.stringify(flows.map((f) => ({ flow: f, tasks: tasks(db, f) })), null, 2));
       return flows.forEach(printFlow);
     }
+    case 'guide': return console.log(guide(c));
+    case 'peek': return console.log(ops.peek(t()));
     case 'presets': {
       const here = currentHarness();
       for (const [name, p] of Object.entries(c.presets)) {
@@ -195,7 +203,7 @@ async function main(): Promise<void> {
       ops.launch(db, c, x, 'Your tab was closed. Check git status and the spec, then continue where you left off.');
       return;
     }
-    case 'brief': return console.log(ops.brief(t()));
+    case 'brief': return console.log(ops.brief(c, t()));
     case 'spec': return console.log(ops.spec(t()));
     case 'feedback': return console.log(ops.feedback(t()));
     case 'report': ops.report(db, t(), body()); return done(args[0]);
@@ -228,7 +236,6 @@ async function main(): Promise<void> {
       if (!LEVELS.includes(level)) throw new Error(`complexity is ${LEVELS.join(', ')}`);
       return console.log(ops.submit(db, c, t(), level, body(), o['behavior-unchanged']));
     }
-    case 'review-map': return console.log(ops.openMap(db, c, args[0] ? t() : ops.taskHere(db), o.force));
     case 'review': return console.log(ops.openReview(db, c, t()));
     case 'accept': ops.accept(db, t(), need(o.quote, '--quote')); return done(args[0]);
     case 'changes': {
@@ -275,7 +282,9 @@ async function main(): Promise<void> {
     }
     case 'cleanup': return ops.cleanup(db, c, t());
     case 'ui': return o.detach ? detachUi(argv.filter((a) => a !== '--detach')) : startUi(db, c, Number(o.port ?? c.port), args[0], o.open);
-    default: throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
+    default:
+      if (Object.hasOwn(c.reviewCommands ?? {}, cmd)) return console.log(ops.reviewCommand(db, c, cmd, args[0] ? t() : ops.taskHere(db), o.force));
+      throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
   }
   }
 

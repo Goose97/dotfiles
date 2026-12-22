@@ -121,7 +121,7 @@ function commits(){
 }
 function render(){
   const w=data.tasks.filter(waiting),drafts=w.filter(t=>t.status==='draft'),rest=w.filter(t=>t.status!=='draft');
-  $('#inbox').replaceChildren(...(w.length?[...(drafts.length?[el('button',{textContent:`Approve the plan (${drafts.length} tasks)`,onclick:()=>pick(drafts[0].id)})]:[]),...rest.map(t=>el('button',{textContent:`${t.id} ${t.title}: ${escalated(t)?'finding needs you':t.status==='inbox'?t.review.modes.join(' + '):yours(t)?'check it, then peanut taskflow verify '+t.flow+'/'+t.id+' pass|fail':'blocked'}`,onclick:()=>pick(t.id)}))]:[el('span',{textContent:'Nothing right now.'})]));
+  $('#inbox').replaceChildren(...(w.length?[...(drafts.length?[el('button',{textContent:`Approve the plan (${drafts.length} tasks)`,onclick:()=>pick(drafts[0].id)})]:[]),...rest.map(t=>el('button',{textContent:`${t.id} ${t.title}: ${escalated(t)?'finding needs you':t.status==='inbox'?t.review.modes.join(' + '):yours(t)?'check it, then taskflow verify '+t.flow+'/'+t.id+' pass|fail':'blocked'}`,onclick:()=>pick(t.id)}))]:[el('span',{textContent:'Nothing right now.'})]));
   document.title=(w.length?`(${w.length}) `:'')+'taskflow';graph();commits();side();
   $('#log').replaceChildren(...data.events.map(e=>el('div',{textContent:`${new Date(e.at).toLocaleTimeString()}  ${e.task??'flow'}  ${e.type.replaceAll('_',' ')}${e.detail?': '+cut(e.detail,160):''}`})));
 }
@@ -130,7 +130,7 @@ async function tick(){try{
   if(s.options.length!==flows.length)s.replaceChildren(...flows.map(f=>el('option',{value:f.id,textContent:f.title})));
   if(!cur){$('#live').textContent='No flows yet';return}s.value=cur;
   const raw=await fetch('/api/flow?'+new URLSearchParams({flow:cur})).then(r=>{if(!r.ok)throw 0;return r.text()});$('#live').textContent='Live';if(raw!==last){last=raw;data=JSON.parse(raw);render()}
-}catch{$('#live').textContent='Disconnected: run "peanut taskflow ui"'}}
+}catch{$('#live').textContent='Disconnected: run "taskflow ui"'}}
 const grip=$('#grip'),root=document.documentElement,saved=()=>{try{return Number(localStorage.getItem('taskflow.side'))}catch{return 0}};
 function setSide(px){const max=Math.max(320,innerWidth-380);px=Math.round(Math.min(max,Math.max(320,px)));root.style.setProperty('--side',px+'px');for(const[k,v]of[['now',px],['min',320],['max',max]])grip.setAttribute('aria-value'+k,v);return px}
 const keep=px=>{try{localStorage.setItem('taskflow.side',setSide(px))}catch{setSide(px)}},width=()=>$('#side').getBoundingClientRect().width;

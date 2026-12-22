@@ -3,7 +3,8 @@ import type { Handle, Kit } from '../hooks.ts';
 import { run } from '../sh.ts';
 
 /**
- * Runs a flow in Rex: a session per flow, a tab per implementer, and the review next to the implementer in its tab.
+ * Runs a flow in Rex: a session per flow and a tab per implementer. How the human reviews in that tab is theirs to say, with
+ * `split` and `float` to build it from.
  *
  * A handle is a pane ID. An implementer's also has its tab, after a space: closing the tab also closes panes the human
  * opened there, and it has to work when the implementer's own pane is gone.
@@ -11,10 +12,6 @@ import { run } from '../sh.ts';
 export type RexOptions = {
   /** Mute the flow's tabs except while they wait on the user. On unless this is false. */
   quietTabs?: boolean;
-  /** What the human reviews a diff in, such as `main..HEAD`. */
-  review?: { name: string; command: (range: string) => string[] };
-  /** review-map opens in a floating pane. `minimized` needs a key of yours that shows it; `hint` tells the human which. */
-  map?: { minimized?: boolean; hint?: string };
 };
 
 const blockOf = (h: Handle) => h.split(' ')[0];
@@ -88,9 +85,10 @@ function openFlowSession(flow: string, coordinator: Handle | null): void {
   }
 }
 
-/** A pane in the implementer's tab. It gets the worktree's own environment, so that links in review-map open in the editor there. */
-const pane = (cwd: string, label: string, command: string[]) => ({ block: { label, flavor: 'com.superlogical.terminal.shell', options: {
-  cwd, interactive: true, command: ['sh', '-c', 'eval "$(mise env -s bash 2>/dev/null)"; exec "$0" "$@"', ...command],
+type PaneOptions = { tab: Handle; cwd: string; name: string; argv: string[] };
+/** It gets the directory's own mise environment, so that what runs there finds the repo's tools. */
+const layout = ({ cwd, name, argv }: PaneOptions) => ({ block: { label: name, flavor: 'com.superlogical.terminal.shell', options: {
+  cwd, interactive: true, command: ['sh', '-c', 'eval "$(mise env -s bash 2>/dev/null)"; exec "$0" "$@"', ...argv],
 } } });
 function tabOf(h: Handle) {
   const at = paneOf(h);
@@ -98,12 +96,39 @@ function tabOf(h: Handle) {
   return { window: at.window, call: (method: string, args: object) => run('rex', ['api', 'call', '-s', at.session, method, JSON.stringify(args)]) };
 }
 
+/** Opens a pane left of the implementer, or right of it, taking `ratio` of the width. */
+export function split(o: PaneOptions & { side?: 'left' | 'right'; ratio?: number }): Handle {
+  return JSON.parse(tabOf(o.tab).call('session.new_split', { anchor_id: blockOf(o.tab), direction: 'horizontal', side: o.side === 'right' ? 'after' : 'before',
+    ratio: o.ratio ?? 2 / 3, focus: false, layout: layout(o) })).block_ids[0];
+}
+
+/** Opens a pane that floats over the implementer's tab. `minimized` needs a key in your Rex config that shows it. */
+export function float(o: PaneOptions & { minimized?: boolean }): Handle {
+  const { window, call } = tabOf(o.tab);
+  const out = JSON.parse(call('session.new_layer', { window_id: window, bounds: [0.08, 0.06, 0.84, 0.88], focus: false, layout: layout(o) }));
+  if (o.minimized) call('session.set_layer_state', { layer_id: out.layer_id, state: 'minimized' });
+  return out.block_ids[0];
+}
+
+const guide = (o: RexOptions) => `## Where it runs: Rex
+
+**Each flow has its own Rex session.** The first \`plan import\` of a flow creates a session named after it, moves your tab
+there, and renames the tab to "coordinator"; implementers' tabs open beside it. You keep running through the move. Don't
+create, move or rename any of it yourself. If the import warns that the session isn't fully set up, tell the user once and
+carry on.
+${o.quietTabs === false ? `
+Rex notifies the user whenever an agent's turn ends, yours included.` : `
+**Tabs are muted.** Rex notifies the user whenever an agent's turn ends, so taskflow mutes this flow's tabs, yours
+included, and unmutes yours only for a turn that ends with something new waiting on the user. Without \`needs-user\` where
+the skill asks for it, your tab stays silent and they don't know you stopped. An implementer's tab is muted too, so the
+user hasn't heard of a prompt it stands at. If a command warns that it couldn't mute a tab, tell the user once that Remote
+Control is off in Rex's settings, and carry on: the tabs then notify as they used to.`}`;
+
 export function rexKit(o: RexOptions = {}): Kit {
-  // git's own pager settings quit when the diff fits on one screen, which would close the pane.
-  const review = o.review ?? { name: 'the diff', command: (range: string) => ['git', '-c', 'core.pager=less -+F -R', 'diff', range] };
   const quiet = o.quietTabs === false ? () => {} : mute;
   return {
     name: 'rex',
+    guide: guide(o),
     actions: {
       'coordinator.here': () => process.env.REX_BLOCK ?? null,
       'implementer.open': ({ label, cwd, argv, forUser }) => {
@@ -123,6 +148,7 @@ export function rexKit(o: RexOptions = {}): Kit {
         run('rex', ['send-key', '-s', block, '-b', block, 'enter']);
       },
       'implementer.alive': ({ tab }) => alive(tab),
+      'implementer.peek': ({ tab }) => run('rex', ['capture', '-s', blockOf(tab), '-b', blockOf(tab), '--trim']),
       'implementer.close': ({ tab, coordinator }) => {
         const at = paneOf(tab);
         const window = windowIn(tab) ?? at?.window;
@@ -132,24 +158,8 @@ export function rexKit(o: RexOptions = {}): Kit {
         if (target && spawnSync('rex', ['window', 'inspect', ...target, '--json']).status === 0) run('rex', ['window', 'close', ...target]);
         closePane(tab);
       },
-      // The review on the left two thirds, the implementer on the right.
-      'review.open': ({ task, label, tab, range, current }) => {
-        const where = `in the tab "${label}": ${review.name} on the left, the implementer on the right`;
-        if (current) return { pane: current, where };
-        const out = JSON.parse(tabOf(tab).call('session.new_split', { anchor_id: blockOf(tab), direction: 'horizontal', side: 'before', ratio: 2 / 3, focus: false,
-          layout: pane(task.worktree!, review.name, review.command(range)) }));
-        return { pane: out.block_ids[0], where };
-      },
-      'map.open': ({ task, label, tab, argv, current }) => {
-        const where = `in a floating pane of the tab "${label}"${o.map?.hint ? `; ${o.map.hint}` : ''}`;
-        if (current) return { pane: current, where };
-        const { window, call } = tabOf(tab);
-        const out = JSON.parse(call('session.new_layer', { window_id: window, bounds: [0.08, 0.06, 0.84, 0.88], focus: false, layout: pane(task.worktree!, 'review', argv) }));
-        if (o.map?.minimized) call('session.set_layer_state', { layer_id: out.layer_id, state: 'minimized' });
-        return { pane: out.block_ids[0], where };
-      },
-      'review.alive': ({ pane }) => alive(pane),
-      'review.close': ({ pane }) => closePane(pane),
+      'pane.alive': ({ pane }) => alive(pane),
+      'pane.close': ({ pane }) => closePane(pane),
     },
     on: {
       'flow.created': ({ flow, coordinator }) => openFlowSession(flow, coordinator),

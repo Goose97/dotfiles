@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { currentHarness, type Harness, HARNESSES } from './harness/index.ts';
 import { LEVELS, type Level } from './matrix.ts';
+import type { Task } from './store.ts';
 import type { Price } from './usage.ts';
 
 export const ROOT = resolve(import.meta.dirname, '..');
@@ -15,7 +16,11 @@ export type RepoConfig = {
   seedIgnored?: { exclude: string[] };
   setup?: string[];
   gate?: string[];
+  /** A lock for what the tests of all worktrees share, such as a database. */
   testLock?: string;
+  /** What the coordinator has to know about this repo, and what an implementer in it has to. */
+  notes?: string[];
+  implementerNotes?: string[];
   contract?: { command: string; files: Record<string, string> };
   /** Brings a contract into this repo, say by generating an SDK. It finds the files in $TASKFLOW_CONTRACT. `env` can prepare
    * an empty folder for the command, and returns more variables for it. */
@@ -29,6 +34,15 @@ export type Preset = {
   reviewer: { harness: Harness; model: string };
   /** Reads each task for the coordinator, so the coordinator keeps the verdict and not the diff. */
   checker: { harness: Harness; model: string };
+};
+export type ReviewCommand = {
+  /** One line for `help` and the guide. */
+  help: string;
+  /**
+   * Opens a pane for the human and returns it. `base` is where what they haven't seen starts, `reviewer` the preset's
+   * model for reviews, and `current` the pane this command opened before, if it is still open.
+   */
+  run: (x: { task: Task; label: string; tab: string; base: string; reviewer: { harness: Harness; model: string }; current: string | null }) => { pane: string; where: string };
 };
 export type Config = {
   worktreeRoot: string;
@@ -46,8 +60,8 @@ export type Config = {
   };
   /** List prices by model, without the provider. */
   prices?: Record<string, Price>;
-  /** A copy of the review-map plugin for a Claude Code reviewer that doesn't have it installed. pi has it as a package. */
-  reviewMapPlugin?: string;
+  /** Commands of the user's own for looking at a task: `taskflow NAME [REF]`. A built-in command of the same name wins. */
+  reviewCommands?: Record<string, ReviewCommand>;
   reviewer: { timeoutMinutes: number };
   /** Defaults to the reviewer's. */
   checker?: { timeoutMinutes: number };
@@ -59,6 +73,7 @@ export type Config = {
 export const configFile = () => expand(process.env.TASKFLOW_CONFIG ?? '~/.config/taskflow/config.ts');
 
 export function validate(c: Config): void {
+  for (const [name, x] of Object.entries(c.reviewCommands ?? {})) if (typeof x?.run !== 'function' || !x.help) throw new Error(`config: review command ${name} needs help and a run function`);
   if (!Object.keys(c.repos ?? {}).length) throw new Error('config: name at least one repo in repos');
   for (const [name, r] of Object.entries(c.repos)) if (!r?.path || !r.base) throw new Error(`config: repo ${name} needs a path and a base branch`);
   if (!c.presets?.[c.defaultPreset]) throw new Error(`config: defaultPreset "${c.defaultPreset}" is not in presets`);

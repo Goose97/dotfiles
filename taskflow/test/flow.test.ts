@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,7 +11,7 @@ import { merge } from '../src/load.ts';
 import { commits } from '../src/ops.ts';
 
 // Real git and the real CLI; only Rex and pi are stand-ins.
-const CLI = join(import.meta.dirname, '../../bin/peanut');
+const CLI = join(import.meta.dirname, '../bin/taskflow');
 const MINE = join(import.meta.dirname, '../config/config.ts');
 function setup() {
   const root = mkdtempSync(join(tmpdir(), 'taskflow-test-'));
@@ -20,6 +20,7 @@ function setup() {
   const script = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/bash\n${body}`); chmodSync(join(bin, name), 0o755); };
   script('rex', `echo "$@" >> ${root}/rex.log\n[ "$1 $2" = "window new" ] && rm -f ${root}/closed-block:aa-11 ${root}/closed-w && echo '{"block_ids":["block:aa-11"]}'
 [ "$1 $2" = "block close" ] && touch ${root}/closed-$3
+[ "$1" = capture ] && { for n in $(seq 100); do echo "line $n"; done; echo; echo "Do you trust this folder?"; echo; }
 [ "$1" = new ] && echo '{"session_id":"new-s","initial_windows":[{"window_id":"shell-w"}]}'
 [ "$1 $2" = "session inspect" ] && echo '{"active_window_id":"cw"}'
 [ "$1 $2" = "window move" ] && [ -e ${root}/no-move ] && exit 1
@@ -49,14 +50,13 @@ exit 0\n`);
       claude: { coordinator: 'claude', implementer: { harness: 'claude', model: 'opus' }, reviewer: { harness: 'pi', model: 'm' }, checker: { harness: 'claude', model: 'ck' } },
       pi: { coordinator: 'pi', implementer: { harness: 'pi', model: 'pm' }, reviewer: { harness: 'claude', model: 'cm' }, checker: { harness: 'claude', model: 'ck' } },
     },
-    reviewMapPlugin: '/plugins/review-map',
     repos: {
       api: { path: join(root, 'api'), base: 'main', link: ['.env'], gate: ['[ "$FROM_MISE" = yes ]', '! grep -q BAD file'], testLock: 'db', contract: { command: 'cp contract openapi.yaml', files: { 'index.yaml': 'openapi.yaml' } } },
       client: { path: join(root, 'client'), base: 'main', link: ['.env'], applyContract: { command: 'mkdir -p sdk && curl -s -k https://localhost:6001/api/v2/openapi/index.yaml -o sdk/spec' } },
     },
   };
   // The hooks are my own (config/config.ts), and the client's SDK comes through the recipe's stand-in for curl.
-  const configure = (c: object, hooks = "{ use: mine(tf).use }") => writeFileSync(join(root, 'config.mjs'), `import mine from ${JSON.stringify(MINE)};
+  const configure = (c: object, hooks = "(({ use, actions, reviewCommands }) => ({ use, actions, reviewCommands }))(mine(tf))") => writeFileSync(join(root, 'config.mjs'), `import mine from ${JSON.stringify(MINE)};
 export default async (tf) => {
   const c = ${JSON.stringify(c)};
   c.repos.client.applyContract.env = tf.recipes.pancakeClient({ path: '' }).applyContract.env;
@@ -67,7 +67,7 @@ export default async (tf) => {
   const { CLAUDECODE: _c, PI_CODING_AGENT: _p, REX_BLOCK: _b, ...outer } = process.env;
   const env: NodeJS.ProcessEnv = { ...outer, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.mjs'), TASKFLOW_STATE: join(root, 'state'),
     TASKFLOW_CLAUDE_LOGS: join(root, 'claude-logs'), TASKFLOW_PI_LOGS: join(root, 'pi-logs'), REX_SESSION: 's' };
-  const cli = (args: string[], input = '', extra: NodeJS.ProcessEnv = {}) => spawnSync(CLI, ['taskflow', ...args], { env: { ...env, ...extra }, input, encoding: 'utf8' });
+  const cli = (args: string[], input = '', extra: NodeJS.ProcessEnv = {}) => spawnSync(CLI, args, { env: { ...env, ...extra }, input, encoding: 'utf8' });
   const ok = (args: string[], input?: string, extra?: NodeJS.ProcessEnv) => { const r = cli(args, input, extra); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`); return r.stdout; };
   const fails = (args: string[], why: RegExp, input?: string) => { const r = cli(args, input); assert.notEqual(r.status, 0, args.join(' ')); assert.match(r.stderr, why); };
   const status = (id: string) => JSON.parse(ok(['show', `f/${id}`, '--json']));
@@ -209,7 +209,7 @@ test('review gates hold', () => {
   f.ok(['gate', 'f/A1']);
   f.fails(['submit', 'f/A1', '--complexity', 'low', '--behavior-unchanged', 'x', '--file', '-'], /needs human review/, 's');
   f.fails(['accept', 'f/A1', '--quote', 'ok'], /not in the inbox/);
-  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'medium', '--file', '-'], 's'), /medium \(planned: low\)[\s\S]*review-map/);
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'medium', '--file', '-'], 's'), /medium \(planned: low\)[\s\S]*walkthrough/);
   f.fails(['accept', 'f/A1'], /--quote/);
 
   // A commit slipped in after submission can't be accepted unseen.
@@ -229,7 +229,7 @@ test('review gates hold', () => {
   // review-map waits until the human asks for it, and finds the task from its worktree.
   assert.equal(opened('new_layer').length, 1); // the forced one above
   f.fails(['review-map'], /not in a task worktree/);
-  assert.match(f.sh(f.wt('api', 'A1'), `${CLI} taskflow review-map`, f.env), /is starting/);
+  assert.match(f.sh(f.wt('api', 'A1'), `${CLI} review-map`, f.env), /is starting/);
   assert.match(f.ok(['review-map', 'f/A1']), /already open/);
   assert.equal(opened('new_layer')[0].layout.block.label, 'review');
   assert.equal(opened('new_layer')[0].window_id, 'w');
@@ -280,7 +280,7 @@ test('presets pick the implementer and reviewer, and a started task keeps its ha
   f.ok(['plan', 'approve', 'f', '--quote', 'go']);
   f.ok(['start', 'f/A1']);
   const sid = f.status('A1').session_id;
-  assert.equal(lastTab(), `window new -s s A1 T -c ${f.wt('api', 'A1')} --focus=false --json -- pi --model pm --name tf-f-A1 --session-id ${sid} --no-approve --skill .claude/skills -- Implement task f/A1. Run \`peanut taskflow brief f/A1\` for your instructions and the spec, then start.`);
+  assert.equal(lastTab(), `window new -s s A1 T -c ${f.wt('api', 'A1')} --focus=false --json -- pi --model pm --name tf-f-A1 --session-id ${sid} --no-approve --skill .claude/skills -- Implement task f/A1. Run \`taskflow brief f/A1\` for your instructions and the spec, then start.`);
   assert.deepEqual([f.status('A1').harness, f.status('A1').model], ['pi', 'pm']);
 
   // Switching the flow to Claude Code applies to tasks that haven't started; A1 resumes its pi session.
@@ -310,7 +310,7 @@ test('a Claude Code reviewer runs review-map and the AI review', () => {
   f.ok(['review-map', 'f/A1']);
   const layer = [...readFileSync(join(f.root, 'rex.log'), 'utf8').matchAll(/session.new_layer (.*)/g)].map((m) => JSON.parse(m[1])).at(-1);
   const command = layer.layout.block.options.command.slice(3);
-  assert.deepEqual(command.slice(0, 8), ['claude', '--model', 'cm', '--name', 'review-f-A1', '--plugin-dir', '/plugins/review-map', '--']);
+  assert.deepEqual(command.slice(0, 8), ['claude', '--model', 'cm', '--name', 'review-f-A1', '--plugin-dir', join(homedir(), 'workspace/pancake-work/pancake-work-skills/plugins/review-map'), '--']);
   assert.match(command[8], /^\/review-map:review-map --local --base [0-9a-f]{40}\./);
 
   f.ok(['accept', 'f/A1', '--quote', 'ok']);
@@ -616,16 +616,16 @@ export default (tf) => {
   const log = (name, x) => appendFileSync(root + '/hooks.log', name + ' ' + JSON.stringify(x) + '\\n');
   const open = (h) => (writeFileSync(root + '/' + h, ''), h);
   const close = (h) => rmSync(root + '/' + h, { force: true });
-  const kit = { name: 'fake', actions: {
+  const kit = { name: 'fake', guide: '## Where it runs: on paper', actions: {
     'coordinator.here': () => process.env.FAKE_PANE ?? null,
     'implementer.open': ({ task, argv, forUser }) => { log('open', [argv[0], forUser]); return open('tab-' + task.id); },
     'implementer.send': ({ text }) => log('send', text),
     'implementer.alive': ({ tab }) => existsSync(root + '/' + tab),
+    'implementer.peek': () => 'busy',
     'implementer.close': ({ tab }) => close(tab),
     'review.open': ({ current }) => ({ pane: current ?? open('pane-review'), where: 'on paper' }),
-    'map.open': () => ({ pane: open('pane-map'), where: 'on the wall' }),
-    'review.alive': ({ pane }) => existsSync(root + '/' + pane),
-    'review.close': ({ pane }) => close(pane),
+    'pane.alive': ({ pane }) => existsSync(root + '/' + pane),
+    'pane.close': ({ pane }) => close(pane),
   } };
   const on = {
     'flow.created': (e) => log('flow.created', e),
@@ -634,7 +634,8 @@ export default (tf) => {
     'task.sentBack': async (e) => { e.task.status = 'mine'; log('task.sentBack', e.detail); throw new Error('boom'); },
   };
   for (const n of ['started', 'reported', 'gated', 'submitted', 'accepted', 'reviewed', 'integrated', 'blocked']) on['task.' + n] = ({ task }) => log('task.' + n, task.status);
-  return { use: [kit], on };
+  const reviewCommands = { map: { help: 'draws it', run: ({ current }) => ({ pane: current ?? open('pane-map'), where: 'on the wall' }) } };
+  return { use: [kit], on, reviewCommands, guide: '## From me' };
 };
 `;
 
@@ -657,7 +658,10 @@ test('hooks can run a flow without Rex, and hear what happens in it', () => {
   f.work('api', 'A1', 'echo two > a');
   f.ok(['gate', 'f/A1', '--no-check']);
   assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /Review it on paper\./);
-  assert.match(f.ok(['review-map', 'f/A1']), /starting on the wall/);
+  assert.match(f.ok(['map', 'f/A1']), /map is starting on the wall/);
+  assert.match(f.ok(['map', 'f/A1']), /already open/);
+  f.fails(['review-map', 'f/A1'], /unknown command/);
+  assert.match(f.ok(['help']), /^Your own +map \[REF\] \[--force\] +draws it$/m);
   assert.ok(existsSync(join(f.root, 'pane-map')));
   f.ok(['accept', 'f/A1', '--quote', 'ok']);
   for (const p of ['tab-A1', 'pane-review', 'pane-map']) assert.equal(existsSync(join(f.root, p)), false, p);
@@ -666,6 +670,9 @@ test('hooks can run a flow without Rex, and hear what happens in it', () => {
     'open ["claude",false]', 'task.started "running"', 'task.reported "reported"', 'send', 'task.sentBack "more"', 'task.reported "reported"',
     'task.gated "gate_passed"', 'task.submitted "inbox"', 'user.needed ["review A1"]', 'task.accepted "ai_review"', 'task.reviewed "approved"', 'task.integrated "integrated"', 'flow.finished "f"',
   ]);
+  const guide = f.ok(['guide']);
+  assert.match(guide, /## Where it runs: on paper\n\n## From me\n\n## The user's review commands\n\n- `taskflow map \[REF\]`: draws it\n[\s\S]*## The repos/);
+  assert.doesNotMatch(guide, /\bRex\b/);
   assert.equal(existsSync(join(f.root, 'rex.log')), false, 'the core never calls Rex itself');
 });
 
@@ -683,14 +690,18 @@ test('hooks that cannot work are refused, and an action can replace the one of a
   assert.equal(f.status('A1').status, 'blocked');
 
   // The kit's defaults, one action of the user's own, and a quoted shell command.
-  hooks(`{ use: [tf.kits.rex()], actions: { 'map.open': () => ({ pane: 'block:cc-33', where: 'elsewhere' }) }, on: { 'task.started': ({ task }) => { tf.sh\`echo \${"it's " + task.id} > ${f.root}/said\`; } } }`);
+  hooks(`{ use: [tf.kits.rex()], on: { 'task.started': ({ task }) => { tf.sh\`echo \${"it's " + task.id} > ${f.root}/said\`; } } }`);
   f.ok(['start', 'f/A1']);
   assert.equal(readFileSync(join(f.root, 'said'), 'utf8'), "it's A1\n");
   f.work('api', 'A1', 'echo one > a');
   f.ok(['gate', 'f/A1', '--no-check']);
-  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /the diff on the left/);
-  assert.match(readFileSync(join(f.root, 'rex.log'), 'utf8'), /session.new_split .*"git","-c","core.pager=less -\+F -R","diff","[0-9a-f]{40}\.\.[0-9a-f]{40}"/);
-  assert.match(f.ok(['review-map', 'f/A1']), /elsewhere/);
+  // How to review is the user's to set up: without that, they get the command, and no pane opens.
+  const range = '[0-9a-f]{40}\\.\\.[0-9a-f]{40}';
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), new RegExp(`Review it with \`git -C ${f.wt('api', 'A1')} diff ${range}\`\\. The implementer is in the tab "A1 T"`));
+  assert.doesNotMatch(readFileSync(join(f.root, 'rex.log'), 'utf8'), /new_split|new_layer/);
+  hooks(`{ use: [tf.kits.rex()], actions: { 'review.open': ({ task, tab, range }) => ({ pane: tf.rex.split({ tab, cwd: task.worktree, name: 'd', argv: ['tool', range], side: 'right', ratio: 0.5 }), where: 'here' }) } }`);
+  assert.match(f.ok(['review', 'f/A1']), /Review it here\./);
+  assert.match(readFileSync(join(f.root, 'rex.log'), 'utf8'), new RegExp(`new_split .*"side":"after","ratio":0.5,.*"tool","${range}"`));
 });
 
 test('a database from before hooks keeps its tabs, and its old needs are not news', () => {
@@ -744,4 +755,32 @@ test('a config changes only what it names', () => {
   f.fails(['ls'], /model x needs a harness \(claude or pi\)/);
   rmSync(join(f.root, 'config.mjs'));
   f.fails(['ls'], /no config at .*config.mjs/);
+});
+
+test('the guide says what the skill leaves to the setup, and peek shows an implementer\'s screen', () => {
+  const f = setup();
+  const claude = f.ok(['guide'], '', { CLAUDECODE: '1' });
+  assert.match(claude, /## Your harness: Claude Code\n[\s\S]*## Where it runs: Rex\n[\s\S]*Tabs are muted[\s\S]*`taskflow review-map \[REF\]`/);
+  assert.match(claude, /\*\*api\*\*: [\s\S]*Exports the contract[\s\S]*\*\*client\*\*: [\s\S]*Exports no contract[\s\S]*Gets code generated/);
+  assert.doesNotMatch(claude, /taskflow_background/);
+  assert.match(f.ok(['guide'], '', { PI_CODING_AGENT: 'true' }), /## Your harness: pi\n[\s\S]*taskflow_background/);
+  const config = structuredClone(f.config) as any;
+  config.repos.api.notes = ['Ask before migrations.'];
+  config.repos.api.implementerNotes = ['Use the factory.'];
+  f.configure(config, '{ use: [tf.kits.rex({ quietTabs: false })] }');
+  assert.match(f.ok(['guide']), /- Ask before migrations\./);
+  assert.doesNotMatch(f.ok(['guide']), /Tabs are muted|Use the factory|nvim|review commands/);
+
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }, { id: 'B1', repo: 'client', category: 'logic' }]));
+  assert.match(f.ok(['brief', 'f/A1']), /## In this repo\n\n- .*`taskflow lock db -- COMMAND`\.\n- Use the factory\.\n\nYour task is f\/A1/);
+  assert.doesNotMatch(f.ok(['brief', 'f/B1']), /## In this repo/);
+  f.fails(['peek', 'f/A1'], /tab of f\/A1 is closed/);
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1']);
+  const seen = f.ok(['peek', 'f/A1']).trimEnd().split('\n');
+  assert.deepEqual([seen.length, seen.at(-1)], [60, 'Do you trust this folder?']);
+
+  // The skill names no setup. Whatever depends on one belongs in the guide.
+  const skill = readFileSync(join(import.meta.dirname, '../skill/SKILL.md'), 'utf8');
+  assert.doesNotMatch(skill, /\bRex\b|\brex |nvim|review-map|peanut|Pancake|cmd\+b|taskflow_background/);
 });

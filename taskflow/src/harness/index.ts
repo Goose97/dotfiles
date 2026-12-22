@@ -4,12 +4,13 @@ import { pi } from './pi.ts';
 
 /** The program an agent runs in. An adapter builds its command lines and reads what it says about usage; hooks decide where it runs. */
 export type Adapter = {
+  title: string;
+  /** For a coordinator that runs in it: how to do what the skill leaves to the harness. */
+  guide: string;
   /** Whether this command runs under it, from the variables it sets for its shell commands. */
   isHere: () => boolean;
   /** Starts an implementer's session, or resumes it. With a null prompt it just waits there. */
   implement: (x: { model: string; name: string; session: string; resume: boolean; worktree: string; prompt: string | null }) => string[];
-  /** Runs the review-map skill for the human. `plugin` is a copy of the plugin to use instead of an installed one. */
-  reviewMap: (x: { model: string; name: string; request: string; plugin?: string }) => string[];
   /** One question with read-only tools, no skills, MCP servers or kept session. `sessions` is a folder for its logs, removed afterwards. */
   ask: (x: { model: string; files: { path: string; text: string }[]; instructions: string; sessions: string }) => { argv: string[]; input?: string };
   /** The answer in what `ask` printed, and its usage: said there, or in session logs to parse. */

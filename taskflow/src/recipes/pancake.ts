@@ -5,6 +5,8 @@ import type { RepoConfig } from '../config.ts';
 /** How to work in the Pancake repos. What you pass replaces the recipe's own: at least `path`, where your clone is. */
 type Mine = Partial<RepoConfig> & { path: string };
 
+const SQUASH = 'PRs are squash-merged, so for a large flow suggest stacked PRs.';
+
 export const pancakeApi = (mine: Mine): RepoConfig => ({
   base: 'origin/develop',
   link: ['.env'],
@@ -13,6 +15,7 @@ export const pancakeApi = (mine: Mine): RepoConfig => ({
   gate: ['mise exec -- mix format --check-formatted'],
   // Every worktree uses the same test database.
   testLock: 'api-test',
+  notes: [SQUASH, "A contract has to reach the API's deployed dev environment before client CI can generate the SDK it needs."],
   contract: {
     command: 'mise exec -- mix openapi.spec.yaml --spec WorkcakeWeb.OpenApiSpec --start-app=false --vendor-extensions=false',
     files: { 'index.yaml': 'openapi.yaml', 'error_codes.yaml': 'priv/error_codes.yml', 'notification_payloads.yaml': 'priv/notification_payloads.yml' },
@@ -29,6 +32,7 @@ export const pancakeClient = (mine: Mine): RepoConfig => ({
   ] },
   setup: ['mise trust -q mise.toml', 'mkdir -p build/ios/SourcePackages build/macos/SourcePackages', 'mise exec -- flutter pub get', 'mise run --force core_gen_intl'],
   gate: [dartFormat()],
+  notes: [SQUASH],
   applyContract: { command: 'mise exec -- bash scripts/run_openapi_generator.sh --source local', env: serveContract },
   ...mine,
 });

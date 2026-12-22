@@ -8,15 +8,16 @@ import { basename, dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { type Config, flowDir, type Preset, ROOT, taskDir } from './config.ts';
+import { repoBrief } from './guide.ts';
 import { type Harness, harness as adapter } from './harness/index.ts';
 import { type Level, LEVELS, reviewFor } from './matrix.ts';
-import { act, emitTask } from './hooks.ts';
+import { act, emitTask, handles } from './hooks.ts';
 import { modelNamed, nameOf, route } from './routing.ts';
 import { git, logged, run, tryGit } from './sh.ts';
 import { event, type Finding, type Item, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
 import { bare, collect, parseLog, record, type Usage } from './usage.ts';
 
-export const CLI = 'peanut taskflow';
+export const CLI = 'taskflow';
 const REFS = join(ROOT, 'skill/references');
 export const ref = (t: Task) => `${t.flow}/${t.id}`;
 export const flowBranch = (flow: string) => `feat/${flow}`;
@@ -235,7 +236,12 @@ export const tabAlive = (t: Task) => t.tab !== null && act('implementer.alive', 
 // Agents get their files through these commands. Giving them the folder with --add-dir would make Claude Code
 // ask the user to trust a new directory for every task.
 export const spec = (t: Task) => read(join(taskDir(t.flow, t.id), 'spec.md'));
-export const brief = (t: Task) => `${read(join(REFS, 'implementer.md'))}\nYour task is ${ref(t)}; use that as REF.\n\n---\n\n${spec(t)}`;
+export const brief = (c: Config, t: Task) => `${read(join(REFS, 'implementer.md'))}\n${repoBrief(c.repos[t.repo])}Your task is ${ref(t)}; use that as REF.\n\n---\n\n${spec(t)}`;
+/** What the implementer's screen shows last: enough to see what it waits at, not its whole scrollback. */
+export function peek(t: Task, lines = 60): string {
+  if (!tabAlive(t)) throw new Error(`the tab of ${ref(t)} is closed`);
+  return act('implementer.peek', { tab: t.tab! }).trimEnd().split('\n').slice(-lines).join('\n');
+}
 export function feedback(t: Task): string {
   const dir = taskDir(t.flow, t.id);
   const n = readdirSync(dir).filter((f) => /^feedback-\d+\.md$/.test(f)).length;
@@ -396,31 +402,32 @@ export function openReview(db: DatabaseSync, c: Config, t: Task): string {
     launch(db, c, t, null);
     t = task(db, ref(t));
   }
+  const range = `${unreviewedFrom(t)}..${t.head_sha}`;
+  if (!handles('review.open')) return `Review it with \`git -C ${t.worktree} diff ${range}\`. The implementer is in the tab "${tabName(t)}".`;
   const current = openPane(db, t, 'review_editor_opened');
-  const { pane, where } = act('review.open', { task: t, label: tabName(t), tab: t.tab!, range: `${unreviewedFrom(t)}..${t.head_sha}`, current });
+  const { pane, where } = act('review.open', { task: t, label: tabName(t), tab: t.tab!, range, current });
   if (pane !== current) event(db, t.flow, t.id, 'review_editor_opened', pane);
-  return `Review it ${where}. For a guided walkthrough: ${CLI} review-map ${ref(t)}`;
+  return `Review it ${where}.`;
 }
 
 /**
- * Starts review-map next to the implementer. Only the human asks for it. With `force`, the task can be at any stage
- * that has a worktree; review-map reads the files as they are, uncommitted changes included.
+ * Runs one of the user's own review commands. Only the human asks for one. With `force`, the task can be at any stage
+ * that has a worktree, whose files may then have uncommitted changes.
  */
-export function openMap(db: DatabaseSync, c: Config, t: Task, force = false): string {
+export function reviewCommand(db: DatabaseSync, c: Config, name: string, t: Task, force = false): string {
   if (t.status !== 'inbox' && !force) throw new Error(`${ref(t)} is ${t.status}, not in the inbox; --force opens it anyway`);
   if (!t.worktree || !existsSync(t.worktree) || !t.session_id) throw new Error(`${ref(t)} is ${t.status} and has no worktree to review`);
-  const current = openPane(db, t, 'review_opened');
+  const type = `review_opened:${name}`;
+  const current = openPane(db, t, type);
   if (!current && !tabAlive(t)) {
     if (t.status === 'inbox') openReview(db, c, t);
     else launch(db, c, t, null);
     t = task(db, ref(t));
   }
-  const { reviewer } = presetOf(db, c, t.flow);
-  const request = `--local --base ${unreviewedFrom(t)}. The intent is stated in the spec that \`${CLI} spec ${ref(t)}\` prints. Don't change any files in this repository.`;
-  const argv = adapter(reviewer.harness).reviewMap({ model: reviewer.model, name: `review-${t.flow}-${t.id}`, request, plugin: c.reviewMapPlugin });
-  const { pane, where } = act('map.open', { task: t, label: tabName(t), tab: t.tab!, argv, current });
-  if (pane !== current) event(db, t.flow, t.id, 'review_opened', pane);
-  return `${ref(t)}: review-map is ${current ? 'already open' : 'starting'} ${where}`;
+  const opened = c.reviewCommands![name].run({ task: structuredClone(t), label: tabName(t), tab: t.tab!, base: unreviewedFrom(t), reviewer: presetOf(db, c, t.flow).reviewer, current });
+  if (typeof opened?.pane !== 'string') throw new Error(`the review command ${name} must return { pane, where }, and not a promise`);
+  if (opened.pane !== current) event(db, t.flow, t.id, type, opened.pane);
+  return `${ref(t)}: ${name} is ${opened.pane === current ? 'already open' : 'starting'} ${opened.where}`;
 }
 
 /** The task whose worktree this is, so that commands run in its tab don't need a REF. */
@@ -433,12 +440,12 @@ export function taskHere(db: DatabaseSync): Task {
 }
 
 const reviewPanes = (db: DatabaseSync, t: Task, type: string) =>
-  (db.prepare('SELECT detail FROM events WHERE flow = ? AND task = ? AND type = ? ORDER BY id').all(t.flow, t.id, type) as { detail: string }[]).map((r) => r.detail);
-const openPane = (db: DatabaseSync, t: Task, type: string) => reviewPanes(db, t, type).findLast((pane) => act('review.alive', { pane })) ?? null;
-const closePanes = (db: DatabaseSync, t: Task, type: string) => reviewPanes(db, t, type).forEach((pane) => { if (act('review.alive', { pane })) act('review.close', { pane }); });
-const closeMap = (db: DatabaseSync, t: Task) => closePanes(db, t, 'review_opened');
+  (db.prepare('SELECT detail FROM events WHERE flow = ? AND task = ? AND type GLOB ? ORDER BY id').all(t.flow, t.id, type) as { detail: string }[]).map((r) => r.detail);
+const openPane = (db: DatabaseSync, t: Task, type: string) => reviewPanes(db, t, type).findLast((pane) => act('pane.alive', { pane })) ?? null;
+const closePanes = (db: DatabaseSync, t: Task, type: string) => reviewPanes(db, t, type).forEach((pane) => { if (act('pane.alive', { pane })) act('pane.close', { pane }); });
+const closeCommands = (db: DatabaseSync, t: Task) => closePanes(db, t, 'review_opened:*');
 function closeReview(db: DatabaseSync, t: Task): void {
-  closeMap(db, t);
+  closeCommands(db, t);
   closePanes(db, t, 'review_editor_opened');
 }
 
@@ -504,7 +511,7 @@ export function takeover(db: DatabaseSync, t: Task): void {
   move(db, t, 'running', 'human takeover');
   emitTask('task.takenOver', t);
   // The diff stays: the human is about to work in this tab.
-  tidy(t, () => closeMap(db, t));
+  tidy(t, () => closeCommands(db, t));
 }
 
 // ---------- AI review ----------

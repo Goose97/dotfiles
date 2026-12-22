@@ -1,16 +1,16 @@
 {
   "categories": {
     "contract":    { "check": ["nullability and optional fields", "error codes", "breaking changes for released clients", "socket events and notification payloads"],
-                     "low": ["spec-diff"], "medium": ["review-map"], "high": ["review-map"] },
+                     "low": ["spec-diff"], "medium": ["walkthrough"], "high": ["walkthrough"] },
     "migration":   { "check": ["table locks on large tables", "backfill", "deploy order against running code", "rollback"],
-                     "low": ["diff", "rollback-plan"], "medium": ["review-map", "rollback-plan"], "high": ["review-map", "rollback-plan", "trial-run"] },
+                     "low": ["diff", "rollback-plan"], "medium": ["walkthrough", "rollback-plan"], "high": ["walkthrough", "rollback-plan", "trial-run"] },
     "logic":       { "check": ["edge cases", "permissions", "tests cover the new behavior"],
-                     "low": ["diff"], "medium": ["review-map"], "high": ["review-map"] },
+                     "low": ["diff"], "medium": ["walkthrough"], "high": ["walkthrough"] },
     "ui":          { "check": ["loading, empty and error states", "design system usage", "desktop and mobile"],
-                     "low": ["screenshots", "diff"], "medium": ["screenshots", "review-map"], "high": ["screenshots", "review-map", "try-it"] },
+                     "low": ["screenshots", "diff"], "medium": ["screenshots", "walkthrough"], "high": ["screenshots", "walkthrough", "try-it"] },
     "mechanical":  { "check": ["no behavior change"],
                      "low": ["summary", "spot-check"], "medium": ["diff"], "high": ["split"] },
     "integration": { "check": ["real API and client together"],
-                     "low": ["test-results"], "medium": ["try-it"], "high": ["try-it", "review-map"] }
+                     "low": ["test-results"], "medium": ["try-it"], "high": ["try-it", "walkthrough"] }
   }
 }

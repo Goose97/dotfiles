@@ -1,6 +1,6 @@
 /**
  * Background commands for a taskflow coordinator running in pi, which has none of its own: the
- * taskflow_background tool starts `peanut taskflow ...` and returns at once, and the command's output comes back
+ * taskflow_background tool starts `taskflow ...` and returns at once, and the command's output comes back
  * as a message that wakes the coordinator when it is idle. So the user can talk to the coordinator while it waits.
  *
  * The tool stays out of other sessions (implementers, reviewers): it turns on once the taskflow skill loads.
@@ -37,16 +37,16 @@ export default function (pi: ExtensionAPI) {
     name: TOOL,
     label: 'taskflow (background)',
     defaultActive: false,
-    description: 'Runs `peanut taskflow ARGS...` in the background and returns at once. When the command exits, its output arrives as a message, which starts a turn if you are idle. Use it where the taskflow skill says to run something in the background, then end your turn unless there is other work.',
+    description: 'Runs `taskflow ARGS...` in the background and returns at once. When the command exits, its output arrives as a message, which starts a turn if you are idle. Use it where the taskflow skill says to run something in the background, then end your turn unless there is other work.',
     parameters: Type.Object({
-      args: Type.Array(Type.String(), { minItems: 1, description: 'The arguments after "peanut taskflow", one per item, e.g. ["wait", "my-flow", "--since", "120"]' }),
+      args: Type.Array(Type.String(), { minItems: 1, description: 'The arguments after "taskflow", one per item, e.g. ["wait", "my-flow", "--since", "120"]' }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const { args } = params as { args: string[] };
       const n = next++;
-      const line = `peanut taskflow ${args.join(' ')}`;
+      const line = `taskflow ${args.join(' ')}`;
       // Its own process group, so Ctrl+C in pi doesn't reach it.
-      const child = spawn('peanut', ['taskflow', ...args], { cwd: ctx.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn('taskflow', args, { cwd: ctx.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '';
       const keep = (b: Buffer) => { out = (out + b.toString()).slice(-KEEP); };
       child.stdout?.on('data', keep);

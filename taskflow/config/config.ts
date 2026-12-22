@@ -1,14 +1,37 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type { Api, UserConfig } from '../src/load.ts';
 
-const work = '~/workspace/pancake-work';
+const work = join(homedir(), 'workspace/pancake-work');
+const reviewMap = `${work}/pancake-work-skills/plugins/review-map`;
 
 /** My taskflow. install.sh links it to ~/.config/taskflow/config.ts. */
 export default (tf: Api): UserConfig => ({
-  // Review in nvim, and keep review-map minimized until cmd+b (toggle_float in system/rex/init.lua) shows it.
-  use: [tf.kits.rex({
-    review: { name: 'nvim', command: (range) => ['nvim', `+PrReview ${range}`] },
-    map: { minimized: true, hint: 'cmd+b shows and hides it' },
-  })],
+  use: [tf.kits.rex()],
+
+  // I review in nvim, left of the implementer.
+  actions: {
+    'review.open': ({ task, label, tab, range, current }) => ({
+      pane: current ?? tf.rex.split({ tab, cwd: task.worktree!, name: 'nvim', argv: ['nvim', `+PrReview ${range}`] }),
+      where: `in the tab "${label}": nvim on the left, the implementer on the right`,
+    }),
+  },
+  reviewCommands: {
+    'review-map': {
+      help: 'guided walkthrough of the change by review-map, in a floating pane that cmd+b shows and hides',
+      run: ({ task, label, tab, base, reviewer, current }) => {
+        const request = `--local --base ${base}. The intent is stated in the spec that \`taskflow spec ${task.flow}/${task.id}\` prints. Don't change any files in this repository.`;
+        const name = `review-${task.flow}-${task.id}`;
+        const argv = reviewer.harness === 'claude'
+          // Claude Code gets the plugin for this session only; its skill is then named after the plugin.
+          ? ['claude', '--model', reviewer.model, '--name', name, '--plugin-dir', reviewMap, '--', `/review-map:review-map ${request}`]
+          // pi has it as a package. --no-approve ignores the repo's own pi files, so pi doesn't ask to trust each worktree.
+          : ['pi', '--no-approve', '--model', reviewer.model, '--name', name, '--', `/skill:review-map ${request}`];
+        // The pane's name is what cmd+b looks for (toggle_float in system/rex/init.lua).
+        return { pane: current ?? tf.rex.float({ tab, cwd: task.worktree!, name: 'review', argv, minimized: true }), where: `in the tab "${label}"; cmd+b shows and hides it` };
+      },
+    },
+  },
 
   worktreeRoot: `${work}/.worktrees`,
   repos: {
@@ -21,7 +44,6 @@ export default (tf: Api): UserConfig => ({
       gate: [tf.recipes.dartFormat('flutter@3.47.8')],
     },
   },
-  reviewMapPlugin: `${work}/pancake-work-skills/plugins/review-map`,
 
   // Gemini takes turns with Claude, through pi.
   models: {

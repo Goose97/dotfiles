@@ -3,7 +3,7 @@
 My agent workflow: a coordinator plans a graph of small tasks, implementers work in their own worktrees
 and Rex tabs, I review, a second model reviews adversarially, and each task lands as one commit on `feat/<flow>`.
 
-A preset in the config says who does what. `peanut taskflow presets` lists them:
+A preset in the config says who does what. `taskflow presets` lists them:
 
 | Preset | Coordinator | Implementers | Reviewer | Checker |
 |---|---|---|---|---|
@@ -19,11 +19,11 @@ A preset in the config says who does what. `peanut taskflow presets` lists them:
 | medium, high, sensitive, contract, migration | Opus, Gemini Neon |
 
 A tier's models take turns within each category, so they get the same kinds of tasks. A plan task can name its
-`implementer`, and `peanut taskflow assign REF MODEL` changes it, also after it started: the new model goes on in a new
+`implementer`, and `taskflow assign REF MODEL` changes it, also after it started: the new model goes on in a new
 session. After two rounds of fixes taskflow suggests moving the task to Opus. Both routing presets share one reviewer,
 because a different reviewer finds different things and the models couldn't be compared.
 
-`peanut taskflow stats` shows what each model cost and how it did: dollars, time, rounds, turns, tokens, first-gate pass
+`taskflow stats` shows what each model cost and how it did: dollars, time, rounds, turns, tokens, first-gate pass
 rate, and findings. `--by complexity`, `category` or `task` splits it, `--json` has every field. A task that moved to
 another model counts for the one that started it, with everything it cost. Implementers' numbers come from the session
 logs of Claude Code and pi, copied to the database before cleanup; the reviewer's and checker's are recorded as they
@@ -35,27 +35,25 @@ The coordinator is wherever I start the skill, and a new flow takes the preset m
 --preset NAME` picks another. A task keeps the implementer it started with, so changing a flow's preset only affects
 tasks that haven't started. pi implementers get the repo's `.claude/skills` through `--skill`, since pi doesn't look there.
 
-Both my guided review (review-map) and the adversarial one run on the preset's reviewer. A Claude Code reviewer gets
-review-map from `reviewMapPlugin` with `--plugin-dir` if that is set, and otherwise needs the plugin installed. It reviews adversarially with
-`claude -p` limited to Read, Grep and Glob. For my review, the
-implementer's tab gets nvim with `:PrReview` on the left. `peanut taskflow review-map` in that tab
-adds review-map when I want it, in a minimized floating pane (cmd+b).
-The checker reads each task for the coordinator (`peanut taskflow check`, which the gate runs once its checks pass): spec, report and diff, and
+The adversarial review runs on the preset's reviewer, with read-only tools: Read, Grep and Glob in Claude Code. My own review
+is set up in my config. The implementer's tab gets nvim with `:PrReview` on the left, and `taskflow review-map` in that
+tab adds review-map when I want it, on the same reviewer, in a minimized floating pane (cmd+b).
+The checker reads each task for the coordinator (`taskflow check`, which the gate runs once its checks pass): spec, report and diff, and
 then only what changed since its last read, or the adversarial findings against the code. It runs headless in the
 same clean export as the adversarial review. The coordinator keeps its verdict instead of the diff, which keeps its
-context small over a long flow; decisions I make in conversation go into `peanut taskflow note`, so compacting the
+context small over a long flow; decisions I make in conversation go into `taskflow note`, so compacting the
 coordinator loses nothing.
 
 Accepting a task closes that tab; its worktree goes once the commit lands, because the adversarial review and
 rebase still need it.
 
 The integration task is mine: nobody starts it. When it's ready I check out `feat/<flow>` in both repos, run them,
-and record the result with `peanut taskflow verify FLOW/TASK pass` or `fail what broke`, which wakes the coordinator.
+and record the result with `taskflow verify FLOW/TASK pass` or `fail what broke`, which wakes the coordinator.
 
-Start Claude Code on Fable and run `/taskflow`, or start pi and run `/skill:taskflow`, then describe the feature. `peanut taskflow help` lists every command
-The coordinator starts the web UI (http://127.0.0.1:4747) and opens it. `peanut taskflow ui` does it by hand. pi has no
+Start Claude Code on Fable and run `/taskflow`, or start pi and run `/skill:taskflow`, then describe the feature. `taskflow help` lists every command
+The coordinator starts the web UI (http://127.0.0.1:4747) and opens it. `taskflow ui` does it by hand. pi has no
 background commands, so `pi/taskflow.ts` (an extension `install.sh` links into `~/.pi/agent/extensions`) adds a
-`taskflow_background` tool: it runs `peanut taskflow …` and wakes the coordinator with the output when it exits, so I can
+`taskflow_background` tool: it runs `taskflow …` and wakes the coordinator with the output when it exits, so I can
 talk to it while it waits. The tool only switches on once the taskflow skill loads. The UI starts with `--detach` there.
 
 Each new flow gets a Rex session named after it. Importing its plan moves the coordinator's tab there, renamed to
@@ -84,15 +82,23 @@ another harness would need.
 
 ## Hooks
 
+The skill holds the workflow and nothing about the setup. `taskflow guide` prints the rest for the coordinator: how its
+harness runs things in the background, what the kit does with tabs, and each repo's `notes`. A kit or config adds to it
+with `guide`, and a repo's `implementerNotes` go into its implementers' instructions.
+
 The core decides what happens to a task. Hooks decide where agents run and who hears about it. They go in the same config
-file. Without any, taskflow uses the Rex kit with its defaults, which show a plain `git diff` for the review and open
-review-map in view.
+file. Without any, taskflow uses the Rex kit: a session per flow, a tab per implementer, and quiet tabs.
 
 ```ts
 export default (tf) => ({
   repos: { /* ... */ },
   use: [tf.kits.rex({ quietTabs: true })],
-  actions: { 'review.open': ({ task, range, current }) => { /* ... */ return { pane: 'my-id', where: 'in my editor' }; } },
+  actions: {
+    'review.open': ({ task, label, tab, range, current }) => ({
+      pane: current ?? tf.rex.split({ tab, cwd: task.worktree, name: 'diff', argv: ['lazygit'] }),
+      where: `in the tab "${label}", on the left`,
+    }),
+  },
   on: { 'task.reported': ({ task }) => { tf.sh`say ${task.id} reported`; } },
 });
 ```
@@ -105,7 +111,11 @@ export default (tf) => ({
 - **Kits** are bundles of both. `src/kits/rex.ts` is the only one so far.
 
 `src/hooks.ts` lists every action and event with what it gets. Panes and tabs are handles that only the hooks can read.
-Whoever replaces `review.open` or `map.open` must return a handle that `review.alive` and `review.close` understand.
+
+**How you review is yours to set up**, and no kit does it. Without `review.open`, `submit` gives you the `git diff` command to
+run. With it, you get the change as you like it: `tf.rex.split` and `tf.rex.float` open panes in the implementer's tab.
+`reviewCommands` adds commands of your own, such as a guided walkthrough: `taskflow NAME [REF]`. `config/config.ts` has mine.
+taskflow closes these panes when the task moves on. A handle from elsewhere needs its own `pane.alive` and `pane.close`.
 
 ## Rex
 
@@ -118,7 +128,7 @@ notify as before. `tf.kits.rex({ quietTabs: false })` turns it off.
 | Where | What |
 |---|---|
 | `skill/` | Coordinator, implementer and reviewer instructions. `install.sh` links it into `~/.claude/skills` and `~/.agents/skills` (pi) |
-| `src/` | The command and web UI, run by `bin/peanut` |
+| `src/`, `bin/taskflow` | The command and web UI. `install.sh` links it into `~/.local/bin` |
 | `src/hooks.ts`, `src/kits/` | The hook points, and the Rex kit |
 | `src/harness/`, `src/recipes/` | Claude Code and pi; the Pancake repos |
 | `config/matrix.json` | Category × complexity → what my review consists of |

@@ -16,7 +16,7 @@ export function reviewFor(category: string, level: Level, sensitive: boolean): {
   const bumped = sensitive ? LEVELS[Math.min(LEVELS.indexOf(level) + 1, 2)] : level;
   let modes = row[bumped];
   // Splitting is about size, so only the task's own level can ask for it.
-  if (modes.includes('split') && bumped !== level) modes = ['review-map'];
+  if (modes.includes('split') && bumped !== level) modes = ['walkthrough'];
   const check = sensitive ? [...row.check, 'authorization, money and data-loss paths'] : row.check;
   return { modes, check };
 }
