@@ -16,6 +16,9 @@ function setup() {
   const script = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/bash\n${body}`); chmodSync(join(bin, name), 0o755); };
   script('rex', `echo "$@" >> ${root}/rex.log\n[ "$1 $2" = "window new" ] && rm -f ${root}/closed-block:aa-11 ${root}/closed-w && echo '{"block_ids":["block:aa-11"]}'
 [ "$1 $2" = "block close" ] && touch ${root}/closed-$3
+[ "$1" = new ] && echo '{"session_id":"new-s","initial_windows":[{"window_id":"shell-w"}]}'
+[ "$1 $2" = "session inspect" ] && echo '{"active_window_id":"cw"}'
+[ "$1 $2" = "window move" ] && [ -e ${root}/no-move ] && exit 1
 [ "$1 $2" = "window close" ] && touch ${root}/closed-$3
 [ "$1 $2" = "window inspect" ] && { [ -e ${root}/closed-$3 ] && exit 1; echo '{}'; }
 [ "$1 $2" = "client ls" ] && echo '{"clients":[{"client_id":"client:app","info":{"kind":"app"},"connection_state":"connected"},{"client_id":"client:cli","connection_state":"connected"}]}'
@@ -49,8 +52,8 @@ exit 0\n`);
     },
   };
   writeFileSync(join(root, 'config.json'), JSON.stringify(config));
-  // Whatever harness runs the tests must not pick the preset.
-  const { CLAUDECODE: _c, PI_CODING_AGENT: _p, ...outer } = process.env;
+  // Whatever harness and pane run the tests must not pick the preset or be the coordinator.
+  const { CLAUDECODE: _c, PI_CODING_AGENT: _p, REX_BLOCK: _b, ...outer } = process.env;
   const env: NodeJS.ProcessEnv = { ...outer, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.json'), TASKFLOW_STATE: join(root, 'state'), REX_SESSION: 's' };
   const cli = (args: string[], input = '', extra: NodeJS.ProcessEnv = {}) => spawnSync(CLI, ['taskflow', ...args], { env: { ...env, ...extra }, input, encoding: 'utf8' });
   const ok = (args: string[], input?: string, extra?: NodeJS.ProcessEnv) => { const r = cli(args, input, extra); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`); return r.stdout; };
@@ -222,7 +225,7 @@ test('review gates hold', () => {
   f.ok(['review', 'f/A1']);
   assert.equal(opened('new_split').length + opened('new_layer').length, 3);
   f.ok(['accept', 'f/A1', '--quote', 'ok']);
-  assert.match(rex(), /block close block:cc-33\n[\s\S]*block close block:bb-22\n[\s\S]*window close w\n/);
+  assert.match(rex(), /block close block:cc-33 -s block:cc-33\n[\s\S]*block close block:bb-22 -s block:bb-22\n[\s\S]*window close w -s s\n/);
   assert.equal(f.status('A1').block_id, null);
   assert.ok(existsSync(f.wt('api', 'A1')));
 
@@ -487,4 +490,24 @@ test('tabs are muted except while they wait on the user', () => {
   g.ok(['plan', 'approve', 'f', '--quote', 'go'], '', co);
   g.ok(['start', 'f/A1'], '', co);
   assert.doesNotMatch(readFileSync(join(g.root, 'rex.log'), 'utf8'), /tab\.mute/);
+});
+
+test("a new flow gets its own Rex session, with the coordinator's tab in it", () => {
+  const f = setup();
+  const co = { REX_BLOCK: 'block:co' };
+  const rex = () => readFileSync(join(f.root, 'rex.log'), 'utf8');
+  const plan = f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]);
+  f.ok(plan, '', co);
+  assert.match(rex(), /^new f --json\n[\s\S]*^window move cw -s s --to new-s --focus\n[\s\S]*^window rename cw coordinator -s new-s\n[\s\S]*^window close shell-w -s new-s\n[\s\S]*session\.select session_id=new-s window_id=cw$/m);
+  f.ok(plan, '', co);
+  assert.equal(rex().match(/^new /gm)?.length, 1, 'importing more tasks keeps the session');
+
+  // If the tab can't move, no empty session is left behind and the plan is imported all the same.
+  const g = setup();
+  writeFileSync(join(g.root, 'no-move'), '');
+  g.ok(g.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '', co);
+  const log = readFileSync(join(g.root, 'rex.log'), 'utf8');
+  assert.match(log, /^kill new-s$/m);
+  assert.doesNotMatch(log, /window rename/);
+  assert.equal(g.status('A1').status, 'draft');
 });

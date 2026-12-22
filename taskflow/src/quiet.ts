@@ -1,6 +1,6 @@
-import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from './config.ts';
+import { clients, paneOf } from './rex.ts';
 import { run } from './sh.ts';
 import { event, tasks } from './store.ts';
 
@@ -13,13 +13,6 @@ import { event, tasks } from './store.ts';
  * settings. When it can't be done the tabs just keep notifying, so a failure is a warning and never an error.
  */
 
-let apps: string[] | undefined;
-function clients(): string[] {
-  if (apps) return apps;
-  const list = JSON.parse(run('rex', ['client', 'ls', '--json'])).clients as { client_id: string; info?: { kind?: string }; connection_state?: string }[];
-  return (apps = list.filter((x) => x.info?.kind === 'app' && x.connection_state === 'connected').map((x) => x.client_id));
-}
-
 let warned = false;
 export function muteTab(c: Config, window: string | null | undefined, muted: boolean): void {
   if (c.quietTabs === false || !window) return;
@@ -31,10 +24,7 @@ export function muteTab(c: Config, window: string | null | undefined, muted: boo
   }
 }
 
-function windowOf(block: string): string | null {
-  const r = spawnSync('rex', ['block', 'inspect', block, '--json'], { encoding: 'utf8' });
-  try { return r.status === 0 ? (JSON.parse(r.stdout).block.window_id as string) : null; } catch { return null; }
-}
+const windowOf = (block: string) => paneOf(block)?.window ?? null;
 
 type Flow = { id: string; coordinator_block: string | null; coordinator_muted: number; announced: string | null; needs_user: string | null };
 const flowRow = (db: DatabaseSync, flow: string) => db.prepare('SELECT id, coordinator_block, coordinator_muted, announced, needs_user FROM flows WHERE id = ?').get(flow) as Flow | undefined;

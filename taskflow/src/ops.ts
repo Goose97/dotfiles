@@ -10,6 +10,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { type Config, flowDir, type Harness, type Preset, ROOT, taskDir } from './config.ts';
 import { type Level, LEVELS, reviewFor } from './matrix.ts';
 import { muteTab } from './quiet.ts';
+import { paneOf } from './rex.ts';
 import { git, logged, run, tryGit } from './sh.ts';
 import { event, type Finding, type Item, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
 
@@ -198,14 +199,14 @@ export async function start(db: DatabaseSync, c: Config, t: Task): Promise<void>
 }
 
 function openTab(label: string, cwd: string, argv: string[]): string {
-  const session = process.env.REX_SESSION ?? process.env.REX_BLOCK;
+  const session = process.env.REX_BLOCK ?? process.env.REX_SESSION; // the pane first: its tab may have moved to the flow's session
   if (!session) throw new Error('not inside Rex: set REX_SESSION');
   const out = JSON.parse(run('rex', ['window', 'new', '-s', session, label, '-c', cwd, '--focus=false', '--json', '--', ...argv]));
   const id = JSON.stringify(out).match(/"(block:[0-9a-f-]+)"/)?.[1];
   if (!id) throw new Error('Rex did not return a pane ID');
   return id;
 }
-export const tabAlive = (id: string | null) => !!id && spawnSync('rex', ['block', 'inspect', id, '--json']).status === 0;
+export const tabAlive = (id: string | null) => paneOf(id) !== null;
 
 // Agents get their files through these commands. Giving them the folder with --add-dir would make Claude Code
 // ask the user to trust a new directory for every task.
@@ -243,7 +244,7 @@ export function launch(db: DatabaseSync, c: Config, t: Task, message?: string | 
   const session = t.session_id ?? randomUUID();
   const prompt = message !== undefined ? message : `Implement task ${ref(t)}. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, then start.`;
   const block = openTab(tabName(t), t.worktree!, implementerArgv(t, harness, model, session, prompt));
-  const window = JSON.parse(run('rex', ['block', 'inspect', block, '--json'])).block.window_id as string;
+  const window = paneOf(block)?.window ?? null;
   db.prepare('UPDATE tasks SET session_id = ?, block_id = ?, window_id = ?, harness = ?, model = ? WHERE flow = ? AND id = ?').run(session, block, window, harness, model, t.flow, t.id);
   event(db, t.flow, t.id, 'tab_opened', block);
   // An implementer's turn ends are for the coordinator. A tab opened with no message is one the human asked for.
@@ -252,8 +253,8 @@ export function launch(db: DatabaseSync, c: Config, t: Task, message?: string | 
 
 function tell(db: DatabaseSync, c: Config, t: Task, message: string): void {
   if (!tabAlive(t.block_id)) return launch(db, c, t, message);
-  run('rex', ['send', '-b', t.block_id!, message]);
-  run('rex', ['send-key', '-b', t.block_id!, 'enter']);
+  run('rex', ['send', '-s', t.block_id!, '-b', t.block_id!, message]);
+  run('rex', ['send-key', '-s', t.block_id!, '-b', t.block_id!, 'enter']);
 }
 
 function assertCommitted(t: Task): string {
@@ -370,8 +371,9 @@ const pane = (t: Task, label: string, ...command: string[]) => ({ block: { label
   cwd: t.worktree, interactive: true, command: ['sh', '-c', 'eval "$(mise env -s bash 2>/dev/null)"; exec "$0" "$@"', ...command],
 } } });
 function implementerTab(t: Task) {
-  const { session_id: session, block } = JSON.parse(run('rex', ['block', 'inspect', t.block_id!, '--json']));
-  return { window: block.window_id as string, call: (method: string, args: object) => run('rex', ['api', 'call', '-s', session, method, JSON.stringify(args)]) };
+  const at = paneOf(t.block_id);
+  if (!at) throw new Error(`the tab of ${ref(t)} is closed`);
+  return { window: at.window, call: (method: string, args: object) => run('rex', ['api', 'call', '-s', at.session, method, JSON.stringify(args)]) };
 }
 const isOpen = (db: DatabaseSync, t: Task, type: string) => reviewBlocks(db, t, type).some(tabAlive);
 
@@ -432,7 +434,7 @@ export function taskHere(db: DatabaseSync): Task {
 
 const reviewBlocks = (db: DatabaseSync, t: Task, type: string) =>
   (db.prepare('SELECT detail FROM events WHERE flow = ? AND task = ? AND type = ?').all(t.flow, t.id, type) as { detail: string }[]).map((r) => r.detail);
-const closeBlock = (id: string | null) => { if (tabAlive(id)) run('rex', ['block', 'close', id!]); };
+const closeBlock = (id: string | null) => { if (tabAlive(id)) run('rex', ['block', 'close', id!, '-s', id!]); };
 const closeMap = (db: DatabaseSync, t: Task) => reviewBlocks(db, t, 'review_opened').forEach(closeBlock);
 function closeReview(db: DatabaseSync, t: Task): void {
   closeMap(db, t);
@@ -447,8 +449,13 @@ function closeReview(db: DatabaseSync, t: Task): void {
 function closeTabs(db: DatabaseSync, t: Task): void {
   closeReview(db, t);
   // Tasks started before window_id was kept: the implementer's pane still knows its window, if it is open.
-  const window = t.window_id ?? (tabAlive(t.block_id) ? JSON.parse(run('rex', ['block', 'inspect', t.block_id!, '--json'])).block.window_id as string : null);
-  if (window && spawnSync('rex', ['window', 'inspect', window, '--json']).status === 0) run('rex', ['window', 'close', window]);
+  const at = paneOf(t.block_id);
+  const window = t.window_id ?? at?.window;
+  // With that pane gone, the window is still in the coordinator's session.
+  const { coordinator_block } = db.prepare('SELECT coordinator_block FROM flows WHERE id = ?').get(t.flow) as { coordinator_block: string | null };
+  const session = at?.session ?? paneOf(coordinator_block)?.session;
+  const target = window ? [window, ...(session ? ['-s', session] : [])] : null;
+  if (target && spawnSync('rex', ['window', 'inspect', ...target, '--json']).status === 0) run('rex', ['window', 'close', ...target]);
   closeBlock(t.block_id);
   // Forgotten, so that `wait` doesn't report a tab we closed ourselves while it is being reopened.
   db.prepare('UPDATE tasks SET block_id = NULL, window_id = NULL WHERE flow = ? AND id = ?').run(t.flow, t.id);

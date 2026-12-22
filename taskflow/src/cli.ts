@@ -6,6 +6,7 @@ import { choosePreset, currentHarness, flowDir, loadConfig, stateDir, taskDir } 
 import { LEVELS, type Level } from './matrix.ts';
 import * as ops from './ops.ts';
 import * as quiet from './quiet.ts';
+import { openFlowSession } from './rex.ts';
 import { startUi } from './server.ts';
 import { event, importPlan, move, open, type Plan, type Task, task, tasks, tx, withLock } from './store.ts';
 
@@ -13,7 +14,8 @@ const HELP = `peanut taskflow: plan, dispatch, review and integrate agent tasks.
 
 Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. The preset says who implements and
                                              reviews: for a new flow, by default the one made for the harness running
-                                             this; for an existing one, --preset changes it for tasks not started yet
+                                             this; for an existing one, --preset changes it for tasks not started yet.
+                                             A new flow gets a Rex session of its name, and this tab moves there
             presets                          the presets in config.json
             plan approve FLOW --quote TEXT   the human approved every draft task
             ls [FLOW] [--json]               every flow and its tasks, and the user's notes
@@ -105,6 +107,7 @@ async function main(): Promise<void> {
         quiet.coordinatorIsHere(db, c, plan.flow);
         mkdirSync(flowDir(plan.flow), { recursive: true });
         ops.writeSpecs(plan);
+        if (isNew) openFlowSession(plan.flow);
         return printFlow(plan.flow);
       }
       if (args[0] !== 'approve') throw new Error('use plan import or plan approve');

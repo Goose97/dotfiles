@@ -17,6 +17,11 @@ flow in the browser. If the UI is already up it says so and exits, which is fine
 error, tell the user and carry on: the flow doesn't depend on it. If it stops while you are working, for
 example because the session that ran it closed, start it again without `--open`.
 
+**Each flow has its own Rex session.** The first `plan import` of a flow creates a session named after it, moves your
+tab there, and renames the tab to "coordinator"; implementers' tabs open beside it. You keep running through the move.
+Don't create, move or rename any of it yourself. Pick a flow name the user will recognize in the session list. If the
+import warns that the session isn't fully set up, tell the user once and carry on.
+
 Planning works best on Fable: if you're on a smaller model, say so once before planning.
 
 ## Your harness and the preset

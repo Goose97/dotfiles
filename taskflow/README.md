@@ -37,6 +37,9 @@ background commands, so `pi/taskflow.ts` (an extension `install.sh` links into `
 `taskflow_background` tool: it runs `peanut taskflow …` and wakes the coordinator with the output when it exits, so I can
 talk to it while it waits. The tool only switches on once the taskflow skill loads. The UI starts with `--detach` there.
 
+Each new flow gets a Rex session named after it. Importing its plan moves the coordinator's tab there, renamed to
+"coordinator", and the implementers' tabs open beside it.
+
 Rex notifies whenever an agent's turn ends, which in a flow is mostly agents handing work to each other. So taskflow
 mutes the tabs it runs in, the coordinator's and each implementer's, and unmutes one only while it waits on me: a plan
 to approve, a task to review, an escalated finding, the integration task, or something the coordinator flags with
