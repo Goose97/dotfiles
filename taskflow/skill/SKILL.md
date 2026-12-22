@@ -128,7 +128,7 @@ you the result here instead, run `verify` yourself with their words as the note.
 
 Then run `peanut taskflow wait FLOW --since N` in the background and end your turn. It exits when a task is
 reported or blocked, when the user verifies the integration task, or after a while with nothing. Pass on the `--since` it prints. If nothing
-arrives, look at the tab with `rex capture -b BLOCK --trim` (the `tab` line of `peanut taskflow show REF`):
+arrives, look at the tab with `rex capture -b BLOCK --trim` (the `block:…` on the `tab` line of `peanut taskflow show REF`):
 the implementer may be at a permission or folder-trust prompt. Its tab is muted, so the user hasn't heard of it:
 tell them, with `needs-user`; don't answer it for them.
 

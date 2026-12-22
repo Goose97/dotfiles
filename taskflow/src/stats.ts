@@ -53,7 +53,7 @@ export function taskStats(db: DatabaseSync, c: Config, flow?: string): TaskStats
     const end = events.findIndex((e) => e.type === 'integrated');
     let waited = 0;
     let inbox: number | null = null;
-    // Only a status ends the time in the inbox; other events, such as opening nvim, happen during it.
+    // Only a status ends the time in the inbox; other events, such as opening the diff, happen during it.
     const statuses = ['running', 'ai_review', 'triage', 'cancelled'];
     for (const e of events) {
       if (e.type === 'inbox') inbox = Date.parse(e.at);

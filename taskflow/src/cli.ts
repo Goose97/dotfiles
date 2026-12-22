@@ -6,7 +6,7 @@ import { choosePreset, currentHarness, flowDir, loadConfig, type Preset, stateDi
 import { LEVELS, type Level } from './matrix.ts';
 import * as ops from './ops.ts';
 import * as quiet from './quiet.ts';
-import { openFlowSession } from './rex.ts';
+import { act, emit, emitTask, flush, loadHooks } from './hooks.ts';
 import { modelNamed, nameOf } from './routing.ts';
 import { startUi } from './server.ts';
 import { type Group, GROUPS, table, taskStats } from './stats.ts';
@@ -87,15 +87,17 @@ const ANSWERS = ['note', 'message', 'plan', 'accept', 'takeover', 'cancel', 'dro
 async function main(): Promise<void> {
   if (!cmd || o.help || cmd === 'help') return console.log(HELP);
   const c = loadConfig();
+  await loadHooks(c);
   const db = open();
   /** The flow whose `wait` returned: its coordinator starts a new turn. */
   let turnOver: string | undefined;
   try { return await command(); } finally {
-    // Whatever the command did to the flow, the tabs follow. Trouble here must not turn the command into a failure.
+    // Whatever the command did to the flow, the hooks hear of it. Trouble here must not turn the command into a failure.
     try {
       if (ANSWERS.includes(cmd)) quiet.answered(db);
-      quiet.sync(db, c, turnOver);
-    } catch (e) { console.error(`taskflow: tabs not updated: ${(e as Error).message}`); }
+      quiet.sync(db, turnOver);
+    } catch (e) { console.error(`taskflow: couldn't tell what waits on the user: ${(e as Error).message}`); }
+    await flush(db);
   }
 
   async function command(): Promise<void> {
@@ -112,10 +114,10 @@ async function main(): Promise<void> {
         importPlan(db, plan, Object.keys(c.repos));
         if (preset) db.prepare('UPDATE flows SET preset = ? WHERE id = ?').run(preset, plan.flow);
         ops.assignModels(db, c, plan, !!preset);
-        quiet.coordinatorIsHere(db, c, plan.flow);
+        quiet.coordinatorIsHere(db, plan.flow);
         mkdirSync(flowDir(plan.flow), { recursive: true });
         ops.writeSpecs(plan);
-        if (isNew) openFlowSession(plan.flow);
+        if (isNew) emit('flow.created', { flow: plan.flow, coordinator: act('coordinator.here') });
         return printFlow(plan.flow);
       }
       if (args[0] !== 'approve') throw new Error('use plan import or plan approve');
@@ -123,9 +125,10 @@ async function main(): Promise<void> {
       const quote = need(o.quote, '--quote');
       const drafts = tasks(db, flow).filter((x) => x.status === 'draft');
       if (!drafts.length) throw new Error('no draft tasks');
-      quiet.coordinatorIsHere(db, c, flow);
+      quiet.coordinatorIsHere(db, flow);
       event(db, flow, null, 'plan_approved', quote);
       for (const d of drafts) move(db, d, 'planned', 'plan approved');
+      emit('plan.approved', { flow, detail: quote });
       return printFlow(flow);
     }
     case 'status': // its old name, for sessions that started before the rename
@@ -161,7 +164,7 @@ async function main(): Promise<void> {
     case 'needs-user': {
       const flow = need(args[0], 'FLOW');
       const said = quiet.needsUser(db, flow, need(args.slice(1).join(' '), 'TEXT'));
-      quiet.coordinatorIsHere(db, c, flow);
+      quiet.coordinatorIsHere(db, flow);
       return console.log(said);
     }
     case 'note': return console.log(ops.note(db, need(args[0], 'FLOW or FLOW/TASK'), need(args.slice(1).join(' '), 'TEXT')));
@@ -169,7 +172,8 @@ async function main(): Promise<void> {
     case 'start': {
       let failed = false;
       for (const r of args) {
-        try { const x = task(db, r); quiet.coordinatorIsHere(db, c, x.flow); await ops.start(db, c, x); done(r); } catch (e) { failed = true; console.error(`${r}: ${(e as Error).message}`); }
+        try { const x = task(db, r); quiet.coordinatorIsHere(db, x.flow); await ops.start(db, c, x); done(r); } catch (e) { failed = true; console.error(`${r}: ${(e as Error).message}`); }
+        await flush(db); // the next task's setup is slow
       }
       if (failed) process.exitCode = 1;
       return;
@@ -177,7 +181,7 @@ async function main(): Promise<void> {
     case 'wait': {
       const flow = need(args[0], 'FLOW');
       tasks(db, flow);
-      quiet.coordinatorIsHere(db, c, flow);
+      quiet.coordinatorIsHere(db, flow);
       console.log(await ops.wait(db, flow, Number(o.since ?? 0), Number(o.minutes ?? 30)));
       turnOver = flow;
       return;
@@ -186,7 +190,7 @@ async function main(): Promise<void> {
     case 'resume': {
       const x = t();
       if (x.status !== 'running' || !x.session_id) throw new Error(`${args[0]} has no running session`);
-      if (ops.tabAlive(x.block_id)) throw new Error('its tab is still open');
+      if (ops.tabAlive(x)) throw new Error('its tab is still open');
       ops.launch(db, c, x, 'Your tab was closed. Check git status and the spec, then continue where you left off.');
       return;
     }
@@ -194,7 +198,12 @@ async function main(): Promise<void> {
     case 'spec': return console.log(ops.spec(t()));
     case 'feedback': return console.log(ops.feedback(t()));
     case 'report': ops.report(db, t(), body()); return done(args[0]);
-    case 'block': move(db, t(), 'blocked', need(args.slice(1).join(' '), 'REASON')); return done(args[0]);
+    case 'block': {
+      const why = need(args.slice(1).join(' '), 'REASON');
+      move(db, t(), 'blocked', why);
+      emitTask('task.blocked', t(), why);
+      return done(args[0]);
+    }
     case 'lock': {
       if (!rest.length) throw new Error('missing -- COMMAND');
       process.exitCode = await withLock(db, need(args[0], 'NAME'), () => spawnSync(rest[0], rest.slice(1), { stdio: 'inherit' }).status ?? 1);
@@ -202,6 +211,7 @@ async function main(): Promise<void> {
     }
     case 'gate': {
       const passed = await ops.gate(db, c, t());
+      await flush(db); // the check is slow
       const x = t();
       console.log(`${args[0]}: ${x.status} (${taskDir(x.flow, x.id)}/gate.log)`);
       if (!passed) { process.exitCode = 1; return; }
@@ -226,7 +236,7 @@ async function main(): Promise<void> {
       if (hint) console.log(hint);
       return;
     }
-    case 'takeover': ops.takeover(db, c, t()); return done(args[0]);
+    case 'takeover': ops.takeover(db, t()); return done(args[0]);
     case 'drop': return console.log(ops.drop(db, t(), need(o.quote, '--quote')));
     case 'ai-review': {
       const found = await ops.aiReview(db, c, t());
@@ -256,7 +266,12 @@ async function main(): Promise<void> {
       else ops.changes(db, c, now, text);
       return done(args[1]);
     }
-    case 'cancel': move(db, t(), 'cancelled', need(o.quote, '--quote')); return done(args[0]);
+    case 'cancel': {
+      const quote = need(o.quote, '--quote');
+      move(db, t(), 'cancelled', quote);
+      emitTask('task.cancelled', t(), quote);
+      return done(args[0]);
+    }
     case 'cleanup': return ops.cleanup(db, c, t());
     case 'ui': return o.detach ? detachUi(argv.filter((a) => a !== '--detach')) : startUi(db, c, Number(o.port ?? c.port), args[0], o.open);
     default: throw new Error(`unknown command "${cmd}"\n\n${HELP}`);

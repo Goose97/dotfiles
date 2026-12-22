@@ -1,6 +1,7 @@
 {
   "worktreeRoot": "~/workspace/pancake-work/.worktrees",
   "defaultPreset": "claude",
+  "hooks": "hooks.ts",
   "presets": {
     "claude": {
       "coordinator": "claude",

@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { Config } from '../src/config.ts';
 import { commits } from '../src/ops.ts';
@@ -45,7 +46,7 @@ exit 0\n`);
       claude: { coordinator: 'claude', implementer: { harness: 'claude', model: 'opus' }, reviewer: { harness: 'pi', model: 'm' }, checker: { harness: 'claude', model: 'ck' } },
       pi: { coordinator: 'pi', implementer: { harness: 'pi', model: 'pm' }, reviewer: { harness: 'claude', model: 'cm' }, checker: { harness: 'claude', model: 'ck' } },
     },
-    reviewMapPlugin: '/plugins/review-map',
+    reviewMapPlugin: '/plugins/review-map', hooks: join(import.meta.dirname, '../config/hooks.ts'),
     repos: {
       api: { path: join(root, 'api'), base: 'main', link: ['.env'], gate: ['[ "$FROM_MISE" = yes ]', '! grep -q BAD file'], testLock: 'db', contract: { command: 'cp contract openapi.yaml', files: { 'index.yaml': 'openapi.yaml' } } },
       client: { path: join(root, 'client'), base: 'main', link: ['.env'], applyContract: 'mkdir -p sdk && curl -s -k https://localhost:6001/api/v2/openapi/index.yaml -o sdk/spec' },
@@ -227,7 +228,7 @@ test('review gates hold', () => {
   assert.equal(opened('new_split').length + opened('new_layer').length, 3);
   f.ok(['accept', 'f/A1', '--quote', 'ok']);
   assert.match(rex(), /block close block:cc-33 -s block:cc-33\n[\s\S]*block close block:bb-22 -s block:bb-22\n[\s\S]*window close w -s s\n/);
-  assert.equal(f.status('A1').block_id, null);
+  assert.equal(f.status('A1').tab, null);
   assert.ok(existsSync(f.wt('api', 'A1')));
 
   writeFileSync(join(f.root, 'review.json'), 'looks good to me');
@@ -596,4 +597,113 @@ test('stats count what each harness logged, and credit the model that started th
   writeFileSync(join(g.root, 'review.json'), JSON.stringify({ type: 'result', result: '{"verdict":"pass","findings":[]}', num_turns: 3, total_cost_usd: 0.25, usage: { input_tokens: 1, output_tokens: 2 }, modelUsage: { cm: {} } }));
   g.ok(['ai-review', 'f/A1']); g.ok(['integrate', 'f/A1', '--file', '-'], 'feat: a');
   assert.equal(JSON.parse(g.ok(['stats', '--json']))[0].reviewCost, 0.25);
+});
+
+/** Hooks that log to a file, with a "tab" that is open while a file exists. */
+const FAKE = `import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+export default (tf) => {
+  const root = import.meta.dirname;
+  const log = (name, x) => appendFileSync(root + '/hooks.log', name + ' ' + JSON.stringify(x) + '\\n');
+  const open = (h) => (writeFileSync(root + '/' + h, ''), h);
+  const close = (h) => rmSync(root + '/' + h, { force: true });
+  const kit = { name: 'fake', actions: {
+    'coordinator.here': () => process.env.FAKE_PANE ?? null,
+    'implementer.open': ({ task, argv, forUser }) => { log('open', [argv[0], forUser]); return open('tab-' + task.id); },
+    'implementer.send': ({ text }) => log('send', text),
+    'implementer.alive': ({ tab }) => existsSync(root + '/' + tab),
+    'implementer.close': ({ tab }) => close(tab),
+    'review.open': ({ current }) => ({ pane: current ?? open('pane-review'), where: 'on paper' }),
+    'map.open': () => ({ pane: open('pane-map'), where: 'on the wall' }),
+    'review.alive': ({ pane }) => existsSync(root + '/' + pane),
+    'review.close': ({ pane }) => close(pane),
+  } };
+  const on = {
+    'flow.created': (e) => log('flow.created', e),
+    'user.needed': (e) => log('user.needed', e.needs),
+    'flow.finished': (e) => log('flow.finished', e.flow),
+    'task.sentBack': async (e) => { e.task.status = 'mine'; log('task.sentBack', e.detail); throw new Error('boom'); },
+  };
+  for (const n of ['started', 'reported', 'gated', 'submitted', 'accepted', 'reviewed', 'integrated', 'blocked']) on['task.' + n] = ({ task }) => log('task.' + n, task.status);
+  return { use: [kit], on };
+};
+`;
+
+test('hooks can run a flow without Rex, and hear what happens in it', () => {
+  const f = setup();
+  writeFileSync(join(f.root, 'hooks.mjs'), FAKE);
+  writeFileSync(join(f.root, 'config.json'), JSON.stringify({ ...f.config, hooks: 'hooks.mjs' }));
+  const log = () => readFileSync(join(f.root, 'hooks.log'), 'utf8').trim().split('\n');
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '', { FAKE_PANE: 'me' });
+  assert.deepEqual(log(), ['flow.created {"flow":"f","coordinator":"me"}', 'user.needed ["approve the plan"]']);
+  f.ok(['ls', 'f']);
+  assert.equal(log().length, 2, 'the same need is told once');
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1']);
+  assert.equal(f.status('A1').tab, 'tab-A1');
+  f.work('api', 'A1', 'echo one > a');
+  // A handler that fails, or changes what it was given, doesn't touch the step.
+  assert.equal(f.ok(['changes', 'f/A1', '--file', '-'], 'more').trim(), 'f/A1: running');
+  assert.equal(f.status('A1').status, 'running');
+  f.work('api', 'A1', 'echo two > a');
+  f.ok(['gate', 'f/A1', '--no-check']);
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /Review it on paper\./);
+  assert.match(f.ok(['review-map', 'f/A1']), /starting on the wall/);
+  assert.ok(existsSync(join(f.root, 'pane-map')));
+  f.ok(['accept', 'f/A1', '--quote', 'ok']);
+  for (const p of ['tab-A1', 'pane-review', 'pane-map']) assert.equal(existsSync(join(f.root, p)), false, p);
+  f.review([]); f.ok(['ai-review', 'f/A1']); f.ok(['integrate', 'f/A1', '--file', '-'], 'feat: a');
+  assert.deepEqual(log().slice(2).map((l) => l.replace(/^(send) .*feedback.*/, '$1')), [
+    'open ["claude",false]', 'task.started "running"', 'task.reported "reported"', 'send', 'task.sentBack "more"', 'task.reported "reported"',
+    'task.gated "gate_passed"', 'task.submitted "inbox"', 'user.needed ["review A1"]', 'task.accepted "ai_review"', 'task.reviewed "approved"', 'task.integrated "integrated"', 'flow.finished "f"',
+  ]);
+  assert.equal(existsSync(join(f.root, 'rex.log')), false, 'the core never calls Rex itself');
+});
+
+test('a hooks file that cannot work is refused, and an action can replace the one of a kit', () => {
+  const f = setup();
+  writeFileSync(join(f.root, 'config.json'), JSON.stringify({ ...f.config, hooks: 'hooks.mjs' }));
+  const hooks = (body: string) => writeFileSync(join(f.root, 'hooks.mjs'), `export default (tf) => (${body});`);
+  f.fails(['ls'], /no hooks file at/);
+  hooks('{}');
+  f.fails(['ls'], /nothing handles coordinator.here, implementer.open/);
+  hooks("{ use: [tf.kits.rex()], on: { 'task.report': () => {} } }");
+  f.fails(['ls'], /hooks: unknown event "task.report"/);
+  hooks("{ use: [tf.kits.rex()], actions: { 'implementer.open': async () => 'x' } }");
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]));
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.fails(['start', 'f/A1'], /implementer.open is async/);
+  assert.equal(f.status('A1').status, 'blocked');
+
+  // The kit's defaults, one action of the user's own, and a quoted shell command.
+  hooks(`{ use: [tf.kits.rex()], actions: { 'map.open': () => ({ pane: 'block:cc-33', where: 'elsewhere' }) }, on: { 'task.started': ({ task }) => { tf.sh\`echo \${"it's " + task.id} > ${f.root}/said\`; } } }`);
+  f.ok(['start', 'f/A1']);
+  assert.equal(readFileSync(join(f.root, 'said'), 'utf8'), "it's A1\n");
+  f.work('api', 'A1', 'echo one > a');
+  f.ok(['gate', 'f/A1', '--no-check']);
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /the diff on the left/);
+  assert.match(readFileSync(join(f.root, 'rex.log'), 'utf8'), /session.new_split .*"git","-c","core.pager=less -\+F -R","diff","[0-9a-f]{40}\.\.[0-9a-f]{40}"/);
+  assert.match(f.ok(['review-map', 'f/A1']), /elsewhere/);
+});
+
+test('a database from before hooks keeps its tabs, and its old needs are not news', () => {
+  const f = setup();
+  f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '', { REX_BLOCK: 'block:co' });
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1']);
+  f.ok(f.plan([{ id: 'A2', repo: 'api', category: 'logic' }]));
+  const db = new DatabaseSync(join(f.root, 'state/taskflow.db'));
+  db.exec(`ALTER TABLE tasks ADD COLUMN block_id TEXT; ALTER TABLE tasks ADD COLUMN window_id TEXT; ALTER TABLE flows ADD COLUMN coordinator_block TEXT;
+    UPDATE tasks SET block_id = 'block:aa-11', window_id = 'w' WHERE id = 'A1'; UPDATE flows SET coordinator_block = coordinator;
+    ALTER TABLE tasks DROP COLUMN tab; ALTER TABLE flows DROP COLUMN coordinator; ALTER TABLE flows DROP COLUMN waiting;`);
+  db.close();
+  writeFileSync(join(f.root, 'hooks.mjs'), `export default (tf) => ({ use: [tf.kits.rex()], on: { 'user.needed': (e) => console.log('NEEDED ' + e.needs) } });`);
+  writeFileSync(join(f.root, 'config.json'), JSON.stringify({ ...f.config, hooks: 'hooks.mjs' }));
+  assert.doesNotMatch(f.ok(['ls', 'f']), /NEEDED/);
+  assert.deepEqual([f.status('A1').tab, f.status('A2').tab], ['block:aa-11 w', null]);
+  const now = new DatabaseSync(join(f.root, 'state/taskflow.db'));
+  assert.equal((now.prepare('SELECT coordinator c FROM flows').get() as any).c, 'block:co');
+  now.close();
+  f.work('api', 'A1', 'echo one > a');
+  f.ok(['gate', 'f/A1', '--no-check']);
+  assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /NEEDED review A1/);
 });

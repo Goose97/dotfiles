@@ -61,6 +61,32 @@ talk to it while it waits. The tool only switches on once the taskflow skill loa
 Each new flow gets a Rex session named after it. Importing its plan moves the coordinator's tab there, renamed to
 "coordinator", and the implementers' tabs open beside it.
 
+## Hooks
+
+The core decides what happens to a task. Hooks decide where agents run and who hears about it, in the file that `hooks` in
+`config/config.json` names: `config/hooks.ts` for my setup. Without one, taskflow uses the Rex kit with its defaults, which
+show a plain `git diff` for the review and open review-map in view.
+
+```ts
+export default (tf) => ({
+  use: [tf.kits.rex({ quietTabs: true })],
+  actions: { 'review.open': ({ task, range, current }) => { /* ... */ return { pane: 'my-id', where: 'in my editor' }; } },
+  on: { 'task.reported': ({ task }) => { tf.sh`say ${task.id} reported`; } },
+});
+```
+
+- **Actions** are jobs the core depends on, such as opening an implementer. Each has one handler, and a later one replaces
+  an earlier one. It returns its result at once; if it throws, the step fails.
+- **Events** tell what happened, such as `task.reported`. Any number of handlers can listen, and they may be async. They run
+  after the state is saved, in the process that ran the command, so a failure is only a warning. If that process is
+  killed first, the event is lost.
+- **Kits** are bundles of both. `src/kits/rex.ts` is the only one so far.
+
+`src/hooks.ts` lists every action and event with what it gets. Panes and tabs are handles that only the hooks can read.
+Whoever replaces `review.open` or `map.open` must return a handle that `review.alive` and `review.close` understand.
+
+## Rex
+
 Rex notifies whenever an agent's turn ends, which in a flow is mostly agents handing work to each other. So taskflow
 mutes the tabs it runs in, the coordinator's and each implementer's, and unmutes one only while it waits on me: a plan
 to approve, a task to review, an escalated finding, the integration task, or something the coordinator flags with
@@ -71,6 +97,8 @@ notify as before. `"quietTabs": false` in `config/config.json` turns it off.
 |---|---|
 | `skill/` | Coordinator, implementer and reviewer instructions. `install.sh` links it into `~/.claude/skills` and `~/.agents/skills` (pi) |
 | `src/` | The command and web UI, run by `bin/peanut` |
+| `src/hooks.ts`, `src/kits/` | The hook points, and the Rex kit |
+| `config/hooks.ts` | My hooks: nvim for reviews, review-map minimized |
 | `config/matrix.json` | Category × complexity → what my review consists of |
 | `config/config.json` | Presets (harness and model per role), models, routing, prices, repos, worktree setup, checks |
 | `~/.local/state/taskflow` | SQLite state, plus specs, reports, packets and reviews as files |

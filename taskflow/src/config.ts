@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { LEVELS, type Level } from './matrix.ts';
 import type { Price } from './usage.ts';
 
@@ -52,14 +52,18 @@ export type Config = {
   /** Defaults to the reviewer's. */
   checker?: { timeoutMinutes: number };
   maxReviewRounds: number;
-  /** Mute the flow's Rex tabs except while they wait on the user (quiet.ts). On unless this is false. */
+  /** The hooks file (hooks.ts), relative to this config. Without one, the Rex kit runs with its defaults. */
+  hooks?: string;
+  /** For the hooks file: mute the flow's tabs except while they wait on the user. On unless this is false. */
   quietTabs?: boolean;
   port: number;
   repos: Record<string, RepoConfig>;
 };
 
 export function loadConfig(): Config {
-  const c: Config = JSON.parse(readFileSync(process.env.TASKFLOW_CONFIG ?? join(ROOT, 'config/config.json'), 'utf8'));
+  const file = process.env.TASKFLOW_CONFIG ?? join(ROOT, 'config/config.json');
+  const c: Config = JSON.parse(readFileSync(file, 'utf8'));
+  if (c.hooks) c.hooks = resolve(dirname(file), expand(c.hooks));
   c.worktreeRoot = expand(c.worktreeRoot);
   for (const r of Object.values(c.repos)) r.path = expand(r.path);
   if (!c.presets?.[c.defaultPreset]) throw new Error(`config: defaultPreset "${c.defaultPreset}" is not in presets`);
