@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { Config, Harness } from './config.ts';
+import type { Config } from './config.ts';
+import type { Harness } from './harness/index.ts';
 import type { Level } from './matrix.ts';
 import type { Task } from './store.ts';
 

@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import type { Config } from '../src/config.ts';
+import { type Config, validate } from '../src/config.ts';
+import { defaults } from '../src/defaults.ts';
+import { merge } from '../src/load.ts';
 import { commits } from '../src/ops.ts';
 
 // Real git and the real CLI; only Rex and pi are stand-ins.
 const CLI = join(import.meta.dirname, '../../bin/peanut');
+const MINE = join(import.meta.dirname, '../config/config.ts');
 function setup() {
   const root = mkdtempSync(join(tmpdir(), 'taskflow-test-'));
   const bin = join(root, 'bin');
@@ -46,16 +49,23 @@ exit 0\n`);
       claude: { coordinator: 'claude', implementer: { harness: 'claude', model: 'opus' }, reviewer: { harness: 'pi', model: 'm' }, checker: { harness: 'claude', model: 'ck' } },
       pi: { coordinator: 'pi', implementer: { harness: 'pi', model: 'pm' }, reviewer: { harness: 'claude', model: 'cm' }, checker: { harness: 'claude', model: 'ck' } },
     },
-    reviewMapPlugin: '/plugins/review-map', hooks: join(import.meta.dirname, '../config/hooks.ts'),
+    reviewMapPlugin: '/plugins/review-map',
     repos: {
       api: { path: join(root, 'api'), base: 'main', link: ['.env'], gate: ['[ "$FROM_MISE" = yes ]', '! grep -q BAD file'], testLock: 'db', contract: { command: 'cp contract openapi.yaml', files: { 'index.yaml': 'openapi.yaml' } } },
-      client: { path: join(root, 'client'), base: 'main', link: ['.env'], applyContract: 'mkdir -p sdk && curl -s -k https://localhost:6001/api/v2/openapi/index.yaml -o sdk/spec' },
+      client: { path: join(root, 'client'), base: 'main', link: ['.env'], applyContract: { command: 'mkdir -p sdk && curl -s -k https://localhost:6001/api/v2/openapi/index.yaml -o sdk/spec' } },
     },
   };
-  writeFileSync(join(root, 'config.json'), JSON.stringify(config));
+  // The hooks are my own (config/config.ts), and the client's SDK comes through the recipe's stand-in for curl.
+  const configure = (c: object, hooks = "{ use: mine(tf).use }") => writeFileSync(join(root, 'config.mjs'), `import mine from ${JSON.stringify(MINE)};
+export default async (tf) => {
+  const c = ${JSON.stringify(c)};
+  c.repos.client.applyContract.env = tf.recipes.pancakeClient({ path: '' }).applyContract.env;
+  return { ...c, ...(${hooks}) };
+};`);
+  configure(config);
   // Whatever harness and pane run the tests must not pick the preset or be the coordinator.
   const { CLAUDECODE: _c, PI_CODING_AGENT: _p, REX_BLOCK: _b, ...outer } = process.env;
-  const env: NodeJS.ProcessEnv = { ...outer, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.json'), TASKFLOW_STATE: join(root, 'state'),
+  const env: NodeJS.ProcessEnv = { ...outer, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.mjs'), TASKFLOW_STATE: join(root, 'state'),
     TASKFLOW_CLAUDE_LOGS: join(root, 'claude-logs'), TASKFLOW_PI_LOGS: join(root, 'pi-logs'), REX_SESSION: 's' };
   const cli = (args: string[], input = '', extra: NodeJS.ProcessEnv = {}) => spawnSync(CLI, ['taskflow', ...args], { env: { ...env, ...extra }, input, encoding: 'utf8' });
   const ok = (args: string[], input?: string, extra?: NodeJS.ProcessEnv) => { const r = cli(args, input, extra); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`); return r.stdout; };
@@ -72,7 +82,7 @@ exit 0\n`);
     ok(['gate', `f/${id}`]); ok(['submit', `f/${id}`, '--complexity', 'low', '--file', '-'], 'sum');
     ok(['accept', `f/${id}`, '--quote', 'ok']); review([]); ok(['ai-review', `f/${id}`]); ok(['integrate', `f/${id}`, '--file', '-'], `feat: ${id}`);
   };
-  return { root, env, config: config as unknown as Config, sh, ok, fails, status, plan, wt, review, work, land };
+  return { root, env, config: config as unknown as Config, configure, sh, ok, fails, status, plan, wt, review, work, land };
 }
 const FINDING = { severity: 'high', file: 'file', line: 1, summary: 's', scenario: 'x' };
 
@@ -487,7 +497,7 @@ test('tabs are muted except while they wait on the user', () => {
 
   // With quietTabs off, nothing is muted.
   const g = setup();
-  writeFileSync(join(g.root, 'config.json'), JSON.stringify({ ...g.config, quietTabs: false }));
+  g.configure(g.config, '{ use: [tf.kits.rex({ quietTabs: false })] }');
   g.ok(g.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '', co);
   g.ok(['plan', 'approve', 'f', '--quote', 'go'], '', co);
   g.ok(['start', 'f/A1'], '', co);
@@ -519,7 +529,7 @@ test('tasks are routed by tier, and a task can move to another model', () => {
   const config = { ...f.config, models: { small: { harness: 'claude', model: 's1' }, tiny: { harness: 'pi', model: 'g/t1' }, big: { harness: 'claude', model: 'b1' } },
     routing: { tiers: { low: ['small', 'tiny'], medium: ['small'], high: ['big'] }, alwaysHigh: ['contract'], escalate: { to: 'big', after: 1 } } } as any;
   config.presets.claude.implementer = 'route';
-  writeFileSync(join(f.root, 'config.json'), JSON.stringify(config));
+  f.configure(config);
   const model = (id: string) => f.status(id).model;
   f.ok(f.plan([
     { id: 'A1', repo: 'api', category: 'logic' }, { id: 'A2', repo: 'api', category: 'logic' }, { id: 'A3', repo: 'api', category: 'ui' },
@@ -554,7 +564,7 @@ test('stats count what each harness logged, and credit the model that started th
   config.presets.claude.implementer.model = 'm1';
   config.presets.pi.implementer.model = 'antigravity/p1';
   config.presets.pi.reviewer = config.presets.claude.reviewer;
-  writeFileSync(join(f.root, 'config.json'), JSON.stringify(config));
+  f.configure(config);
   const log = (dir: string, name: string, lines: object[]) => { mkdirSync(join(f.root, dir, 'wt'), { recursive: true }); writeFileSync(join(f.root, dir, 'a-file'), ''); writeFileSync(join(f.root, dir, 'wt', name), lines.map((l) => JSON.stringify(l)).join('\n') + '\n{"cut'); };
   const at = (s: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, s)).toISOString();
   const run = (id: string, preset: string) => { f.ok([...f.plan([{ id, repo: 'api', category: 'logic' }]), '--preset', preset]); f.ok(['plan', 'approve', 'f', '--quote', 'go']); f.ok(['start', `f/${id}`]); };
@@ -631,7 +641,7 @@ export default (tf) => {
 test('hooks can run a flow without Rex, and hear what happens in it', () => {
   const f = setup();
   writeFileSync(join(f.root, 'hooks.mjs'), FAKE);
-  writeFileSync(join(f.root, 'config.json'), JSON.stringify({ ...f.config, hooks: 'hooks.mjs' }));
+  f.configure(f.config, `(await import(${JSON.stringify(join(f.root, 'hooks.mjs'))})).default(tf)`);
   const log = () => readFileSync(join(f.root, 'hooks.log'), 'utf8').trim().split('\n');
   f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '', { FAKE_PANE: 'me' });
   assert.deepEqual(log(), ['flow.created {"flow":"f","coordinator":"me"}', 'user.needed ["approve the plan"]']);
@@ -659,15 +669,13 @@ test('hooks can run a flow without Rex, and hear what happens in it', () => {
   assert.equal(existsSync(join(f.root, 'rex.log')), false, 'the core never calls Rex itself');
 });
 
-test('a hooks file that cannot work is refused, and an action can replace the one of a kit', () => {
+test('hooks that cannot work are refused, and an action can replace the one of a kit', () => {
   const f = setup();
-  writeFileSync(join(f.root, 'config.json'), JSON.stringify({ ...f.config, hooks: 'hooks.mjs' }));
-  const hooks = (body: string) => writeFileSync(join(f.root, 'hooks.mjs'), `export default (tf) => (${body});`);
-  f.fails(['ls'], /no hooks file at/);
-  hooks('{}');
+  const hooks = (body: string) => f.configure(f.config, body);
+  hooks('{ use: [] }');
   f.fails(['ls'], /nothing handles coordinator.here, implementer.open/);
   hooks("{ use: [tf.kits.rex()], on: { 'task.report': () => {} } }");
-  f.fails(['ls'], /hooks: unknown event "task.report"/);
+  f.fails(['ls'], /config: unknown event "task.report"/);
   hooks("{ use: [tf.kits.rex()], actions: { 'implementer.open': async () => 'x' } }");
   f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]));
   f.ok(['plan', 'approve', 'f', '--quote', 'go']);
@@ -696,8 +704,7 @@ test('a database from before hooks keeps its tabs, and its old needs are not new
     UPDATE tasks SET block_id = 'block:aa-11', window_id = 'w' WHERE id = 'A1'; UPDATE flows SET coordinator_block = coordinator;
     ALTER TABLE tasks DROP COLUMN tab; ALTER TABLE flows DROP COLUMN coordinator; ALTER TABLE flows DROP COLUMN waiting;`);
   db.close();
-  writeFileSync(join(f.root, 'hooks.mjs'), `export default (tf) => ({ use: [tf.kits.rex()], on: { 'user.needed': (e) => console.log('NEEDED ' + e.needs) } });`);
-  writeFileSync(join(f.root, 'config.json'), JSON.stringify({ ...f.config, hooks: 'hooks.mjs' }));
+  f.configure(f.config, `{ use: [tf.kits.rex()], on: { 'user.needed': (e) => console.log('NEEDED ' + e.needs) } }`);
   assert.doesNotMatch(f.ok(['ls', 'f']), /NEEDED/);
   assert.deepEqual([f.status('A1').tab, f.status('A2').tab], ['block:aa-11 w', null]);
   const now = new DatabaseSync(join(f.root, 'state/taskflow.db'));
@@ -706,4 +713,35 @@ test('a database from before hooks keeps its tabs, and its old needs are not new
   f.work('api', 'A1', 'echo one > a');
   f.ok(['gate', 'f/A1', '--no-check']);
   assert.match(f.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 's'), /NEEDED review A1/);
+});
+
+test('a config changes only what it names', () => {
+  validate({ ...defaults, repos: { app: { path: '/a', base: 'main' } } });
+  assert.deepEqual(merge({ a: { x: 1, y: [1, 2] }, b: 1, c: 1 }, { a: { y: [3], z: 1 }, b: null, c: undefined }), { a: { x: 1, y: [3], z: 1 }, c: 1 });
+
+  const f = setup();
+  const only = (body: string) => writeFileSync(join(f.root, 'config.mjs'), `export default (tf) => (${body});`);
+  const repo = (extra = '') => only(`{ repos: { api: tf.recipes.pancakeApi({ path: ${JSON.stringify(join(f.root, 'api'))}, base: 'main' }) }, ${extra} }`);
+  repo();
+  const said = f.ok(['presets']);
+  assert.match(said, /^claude .*implementer by task/m);
+  assert.doesNotMatch(said, /gemini/, 'the defaults need only Claude');
+  repo("models: { mine: { harness: 'pi', model: 'm' } }, routing: { tiers: { low: ['mine'] } }");
+  assert.match(f.ok(['presets']), /low: mine . medium: opus/);
+  repo("presets: { pi: null }");
+  assert.doesNotMatch(f.ok(['presets']), /^pi /m);
+  // A preset of the user's own wins over an earlier one made for the same harness.
+  repo("defaultPreset: 'own', presets: { own: { coordinator: 'claude', implementer: 'route', reviewer: { harness: 'pi', model: 'm' }, checker: { harness: 'pi', model: 'm' } } }");
+  assert.match(f.ok(f.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), undefined, { CLAUDECODE: '1' }), /preset own/);
+
+  repo('repoz: {}');
+  f.fails(['ls'], /config: unknown repoz/);
+  only('{}');
+  f.fails(['ls'], /name at least one repo/);
+  only("{ repos: { api: { path: '/a' } } }");
+  f.fails(['ls'], /repo api needs a path and a base/);
+  repo("models: { x: { harness: 'codex', model: 'm' } }");
+  f.fails(['ls'], /model x needs a harness \(claude or pi\)/);
+  rmSync(join(f.root, 'config.mjs'));
+  f.fails(['ls'], /no config at .*config.mjs/);
 });

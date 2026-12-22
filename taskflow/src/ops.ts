@@ -1,19 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import {
-  appendFileSync, chmodSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
+  appendFileSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
   readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
-import { type Config, flowDir, type Harness, type Preset, ROOT, taskDir } from './config.ts';
+import { type Config, flowDir, type Preset, ROOT, taskDir } from './config.ts';
+import { type Harness, harness as adapter } from './harness/index.ts';
 import { type Level, LEVELS, reviewFor } from './matrix.ts';
 import { act, emitTask } from './hooks.ts';
 import { modelNamed, nameOf, route } from './routing.ts';
 import { git, logged, run, tryGit } from './sh.ts';
 import { event, type Finding, type Item, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
-import { bare, claudeResult, collect, parseLog, record, type Usage } from './usage.ts';
+import { bare, collect, parseLog, record, type Usage } from './usage.ts';
 
 export const CLI = 'peanut taskflow';
 const REFS = join(ROOT, 'skill/references');
@@ -32,7 +33,7 @@ export function presetOf(db: DatabaseSync, c: Config, flow: string): Preset & { 
   const row = db.prepare('SELECT preset FROM flows WHERE id = ?').get(flow) as { preset: string | null } | undefined;
   if (!row) throw new Error(`no flow "${flow}"`);
   const name = row.preset ?? c.defaultPreset;
-  if (!c.presets[name]) throw new Error(`${flow} uses the preset "${name}", which config.json no longer has; pick another with plan import --preset`);
+  if (!c.presets[name]) throw new Error(`${flow} uses the preset "${name}", which your config no longer has; pick another with plan import --preset`);
   return { name, ...c.presets[name] };
 }
 
@@ -174,27 +175,14 @@ export async function prepare(c: Config, repo: string, wt: string, log: string):
   for (const s of r.setup ?? []) if (await logged(s, wt, log)) throw new Error(`setup failed: ${s} (see ${log})`);
 }
 
-/**
- * Regenerates the client SDK from a contract snapshot. The client's own generator only downloads from a
- * server, so it runs unmodified with a `curl` in front of it that serves the snapshot's files.
- */
+/** Brings a contract snapshot into a repo that builds on it, say by regenerating the client SDK. */
 export async function applyContract(c: Config, repo: string, wt: string, files: string, log: string): Promise<void> {
-  const command = c.repos[repo].applyContract;
-  if (!command) return;
-  const shim = mkdtempSync(join(tmpdir(), 'taskflow-curl-'));
+  const apply = c.repos[repo].applyContract;
+  if (!apply) return;
+  const dir = mkdtempSync(join(tmpdir(), 'taskflow-contract-'));
   try {
-    writeFileSync(join(shim, 'curl'), `#!/bin/bash
-out=""; url=""
-while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; http*) url="$1"; shift;; *) shift;; esac; done
-src="$TASKFLOW_CONTRACT/\${url##*/}"
-case "$url" in */api/v2/openapi/*) ;; *) echo "taskflow: unexpected download $url" >&2; exit 1;; esac
-[ -f "$src" ] && [ -n "$out" ] || { echo "taskflow: no contract file for $url" >&2; exit 1; }
-cp "$src" "$out"
-`);
-    chmodSync(join(shim, 'curl'), 0o755);
-    const env = { PATH: `${shim}:${process.env.PATH}`, TASKFLOW_CONTRACT: files };
-    if (await logged(command, wt, log, env)) throw new Error(`SDK generation failed (see ${log})`);
-  } finally { rmSync(shim, { recursive: true, force: true }); }
+    if (await logged(apply.command, wt, log, { TASKFLOW_CONTRACT: files, ...apply.env?.(dir) })) throw new Error(`applying the contract failed (see ${log})`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
 export async function snapshotContract(c: Config, repo: string, wt: string, out: string, log: string): Promise<void> {
@@ -257,17 +245,6 @@ export function feedback(t: Task): string {
 
 const tabName = (t: Task) => `${t.id} ${t.title}`.slice(0, 40);
 
-/** The command line that starts or resumes an implementer. */
-function implementerArgv(t: Task, harness: Harness, model: string, session: string, prompt: string | null): string[] {
-  const name = `tf-${t.flow}-${t.id}`;
-  const message = prompt === null ? [] : ['--', prompt];
-  if (harness === 'claude') return ['claude', '--model', model, '--name', name, ...(t.session_id ? ['--resume', session] : ['--session-id', session]), ...message];
-  // --session-id both creates and resumes. --no-approve skips the trust prompt a new worktree would get for project
-  // files; pi doesn't look in .claude/skills, so the repo's skills are passed by hand.
-  const skills = ['.claude/skills', '.agents/skills'].filter((d) => existsSync(join(t.worktree!, d))).flatMap((d) => ['--skill', d]);
-  return ['pi', '--model', model, '--name', name, '--session-id', session, '--no-approve', ...skills, ...message];
-}
-
 /**
  * Opens the implementer's tab, or reopens it with its conversation intact. With a null message it just waits there.
  * A task keeps the harness and model it started with, even if the flow's preset changes later.
@@ -285,7 +262,8 @@ export function launch(db: DatabaseSync, c: Config, t: Task, message?: string | 
   const prompt = takesOver ? `You take over task ${ref(t)} from another agent. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, and read the work so far: \`git status\` and \`git log -p ${t.base_sha!.slice(0, 10)}..HEAD\`.${message ? ` Then: ${message}` : ' Then wait for instructions.'}`
     : message !== undefined ? message : `Implement task ${ref(t)}. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, then start.`;
   // A tab opened with no message is one the human asked for.
-  const tab = act('implementer.open', { task: t, label: tabName(t), cwd: t.worktree!, argv: implementerArgv(t, harness, model, session, prompt), forUser: prompt === null });
+  const tab = act('implementer.open', { task: t, label: tabName(t), cwd: t.worktree!, forUser: prompt === null,
+    argv: adapter(harness).implement({ model, name: `tf-${t.flow}-${t.id}`, session, resume: !!t.session_id, worktree: t.worktree!, prompt }) });
   db.prepare('UPDATE tasks SET session_id = ?, tab = ?, harness = ?, model = ? WHERE flow = ? AND id = ?').run(session, tab, harness, model, t.flow, t.id);
   db.prepare('INSERT OR IGNORE INTO sessions VALUES (?, ?, ?, ?, ?)').run(t.flow, t.id, session, harness, model);
   event(db, t.flow, t.id, 'tab_opened', tab);
@@ -439,12 +417,7 @@ export function openMap(db: DatabaseSync, c: Config, t: Task, force = false): st
   }
   const { reviewer } = presetOf(db, c, t.flow);
   const request = `--local --base ${unreviewedFrom(t)}. The intent is stated in the spec that \`${CLI} spec ${ref(t)}\` prints. Don't change any files in this repository.`;
-  const name = `review-${t.flow}-${t.id}`;
-  const argv = reviewer.harness === 'claude'
-    // Claude Code gets the plugin for this session only; its skill is then named after the plugin.
-    ? ['claude', '--model', reviewer.model, '--name', name, '--plugin-dir', c.reviewMapPlugin!, '--', `/review-map:review-map ${request}`]
-    // --no-approve ignores the repo's own pi files, so pi doesn't ask to trust a new directory for every task.
-    : ['pi', '--no-approve', '--model', reviewer.model, '--name', name, '--', `/skill:review-map ${request}`];
+  const argv = adapter(reviewer.harness).reviewMap({ model: reviewer.model, name: `review-${t.flow}-${t.id}`, request, plugin: c.reviewMapPlugin });
   const { pane, where } = act('map.open', { task: t, label: tabName(t), tab: t.tab!, argv, current });
   if (pane !== current) event(db, t.flow, t.id, 'review_opened', pane);
   return `${ref(t)}: review-map is ${current ? 'already open' : 'starting'} ${where}`;
@@ -556,7 +529,7 @@ const INPUT = '.taskflow-review';
  */
 function askModel(db: DatabaseSync, c: Config, t: Task, role: 'reviewer' | 'checker', who: Model, files: Record<string, string>, instructions: string, minutes: number, log: string): string {
   const tree = mkdtempSync(join(tmpdir(), 'taskflow-review-'));
-  const sessions = mkdtempSync(join(tmpdir(), 'taskflow-session-')); // pi reports its usage only in a session log
+  const sessions = mkdtempSync(join(tmpdir(), 'taskflow-session-'));
   try {
     const tar = join(tree, '.tree.tar');
     git(t.worktree!, 'archive', '-o', tar, t.head_sha!);
@@ -564,22 +537,15 @@ function askModel(db: DatabaseSync, c: Config, t: Task, role: 'reviewer' | 'chec
     rmSync(tar);
     mkdirSync(join(tree, INPUT));
     for (const [name, text] of Object.entries(files)) writeFileSync(join(tree, INPUT, name), text);
-    const paths = Object.keys(files).map((f) => `${INPUT}/${f}`);
-    // Read-only tools, no skills, MCP servers or kept session, in both harnesses.
-    const [cmd, args, stdin] = who.harness === 'claude'
-      ? ['claude', ['-p', '--model', who.model, '--no-session-persistence', '--strict-mcp-config', '--disable-slash-commands', '--tools', 'Read,Grep,Glob', '--output-format', 'json'],
-        `${paths.map((f) => `<file path="${f}">\n${read(join(tree, f))}\n</file>`).join('\n\n')}\n\n${instructions}`] as const
-      : ['pi', ['-p', '--session-dir', sessions, '--no-skills', '--no-mcp', '--no-approve', '--model', who.model, '--tools', 'read,grep,find,ls', ...paths.map((f) => `@${f}`), instructions], undefined] as const;
+    const { argv: [cmd, ...args], input } = adapter(who.harness).ask({ model: who.model, instructions, sessions, files: Object.entries(files).map(([f, text]) => ({ path: `${INPUT}/${f}`, text })) });
     const at = new Date();
-    const r = spawnSync(cmd, [...args], { cwd: tree, input: stdin, encoding: 'utf8', timeout: minutes * 60_000, maxBuffer: 64 * 1024 * 1024 });
+    const r = spawnSync(cmd, args, { cwd: tree, input, encoding: 'utf8', timeout: minutes * 60_000, maxBuffer: 64 * 1024 * 1024 });
     const ms = Date.now() - at.getTime();
-    const claude = who.harness === 'claude' ? claudeResult(c, who.model, at.toISOString(), ms, r.stdout ?? '') : null;
-    const text = claude?.text ?? r.stdout ?? '';
+    const { text, usage, logs } = adapter(who.harness).answer({ model: who.model, stdout: r.stdout ?? '', sessions, at: at.toISOString(), ms });
     writeFileSync(log, `${text}\n${r.stderr ?? ''}`);
     // A failed run cost something too. Not knowing what must not lose the review.
     tidy(t, () => {
-      const spent: Usage[] = claude ? (claude.usage ? [claude.usage] : [])
-        : (readdirSync(sessions, { recursive: true }) as string[]).filter((f) => f.endsWith('.jsonl')).flatMap((f) => parseLog(c, 'pi', readFileSync(join(sessions, f), 'utf8')));
+      const spent = usage ? [usage] : logs.flatMap((l) => parseLog(c, who.harness, l));
       const none: Usage = { at: at.toISOString(), ms, model: bare(who.model), turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: null };
       for (const u of spent.length ? spent : [none]) record(db, t.flow, t.id, role, basename(log), u);
     }, 'usage not recorded');

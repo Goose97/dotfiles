@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { type Config, ROOT, stateDir, taskDir } from './config.ts';
+import { type Config, configFile, ROOT, stateDir, taskDir } from './config.ts';
 import { reviewFor } from './matrix.ts';
 import { commits } from './ops.ts';
 import { pathsIn } from './paths.ts';
@@ -11,9 +11,9 @@ import { tasks } from './store.ts';
 
 const DOC = /^(spec|report|packet|decisions|feedback-\d+|check-summary|check-changes)\.md$|^(gate|setup|integrate)\.log$|^(review|check)-\d+\.txt$|^check-\d+\.json$/;
 
-// Read at startup, so a server can tell that the code on disk is newer than what it runs.
+// Read at startup, so a server can tell that the code or config on disk is newer than what it runs.
 const src = join(ROOT, 'src');
-const VERSION = String(Math.max(...readdirSync(src).filter((f) => f.endsWith('.ts')).map((f) => statSync(join(src, f)).mtimeMs)));
+const VERSION = String(Math.max(...[...(readdirSync(src, { recursive: true }) as string[]).filter((f) => f.endsWith('.ts')).map((f) => join(src, f)), configFile()].filter(existsSync).map((f) => statSync(f).mtimeMs)));
 type About = { app: string; version: string; pid: number; state: string };
 
 async function running(port: number): Promise<About | null> {

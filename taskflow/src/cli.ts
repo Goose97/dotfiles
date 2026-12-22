@@ -2,11 +2,13 @@ import { mkdirSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs, styleText } from 'node:util';
 import { spawn, spawnSync } from 'node:child_process';
-import { choosePreset, currentHarness, flowDir, loadConfig, type Preset, stateDir, taskDir } from './config.ts';
+import { choosePreset, flowDir, type Preset, stateDir, taskDir } from './config.ts';
 import { LEVELS, type Level } from './matrix.ts';
 import * as ops from './ops.ts';
 import * as quiet from './quiet.ts';
-import { act, emit, emitTask, flush, loadHooks } from './hooks.ts';
+import { currentHarness } from './harness/index.ts';
+import { act, emit, emitTask, flush } from './hooks.ts';
+import { loadConfig } from './load.ts';
 import { modelNamed, nameOf } from './routing.ts';
 import { startUi } from './server.ts';
 import { type Group, GROUPS, table, taskStats } from './stats.ts';
@@ -18,7 +20,7 @@ Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. 
                                              reviews: for a new flow, by default the one made for the harness running
                                              this; for an existing one, --preset changes it for tasks not started yet.
                                              A new flow gets a Rex session of its name, and this tab moves there
-            presets                          the presets in config.json, the models and which tasks they get
+            presets                          the presets in your config, the models and which tasks they get
             assign REF MODEL                 another implementer. A started task goes on in a new session, with the
                                              next changes or message
             plan approve FLOW --quote TEXT   the human approved every draft task
@@ -86,8 +88,7 @@ const ANSWERS = ['note', 'message', 'plan', 'accept', 'takeover', 'cancel', 'dro
 
 async function main(): Promise<void> {
   if (!cmd || o.help || cmd === 'help') return console.log(HELP);
-  const c = loadConfig();
-  await loadHooks(c);
+  const c = await loadConfig();
   const db = open();
   /** The flow whose `wait` returned: its coordinator starts a new turn. */
   let turnOver: string | undefined;

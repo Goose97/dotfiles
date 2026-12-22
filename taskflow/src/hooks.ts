@@ -1,9 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
-import type { Config } from './config.ts';
-import { rexKit } from './kits/rex.ts';
 import { type Task, task } from './store.ts';
 
 /**
@@ -74,7 +70,7 @@ export type Kit = {
   actions?: Partial<Actions>;
   on?: { [K in keyof Events]?: Handler<Events[K]> };
 };
-/** What a hooks file returns: kits, where a later one's action replaces an earlier one's, then handlers of its own. */
+/** The hooks in a config file: kits, where a later one's action replaces an earlier one's, then handlers of its own. */
 export type Hooks = Kit & { use?: Kit[] };
 
 const ACTIONS: Record<keyof Actions, true> = {
@@ -88,7 +84,7 @@ const EVENTS: Record<keyof Events, true> = {
 };
 
 /** Runs a shell command from a hook: sh`say ${text}`. Values are quoted. It throws when the command fails. */
-function sh(parts: TemplateStringsArray, ...values: unknown[]): string {
+export function sh(parts: TemplateStringsArray, ...values: unknown[]): string {
   const command = parts.reduce((s, p, i) => `${s}'${String(values[i - 1]).replaceAll("'", `'\\''`)}'${p}`);
   const r = spawnSync('bash', ['-c', command], { encoding: 'utf8' });
   if (r.error) throw r.error;
@@ -96,20 +92,16 @@ function sh(parts: TemplateStringsArray, ...values: unknown[]): string {
   return r.stdout.trim();
 }
 
-/** What a hooks file gets: `export default (tf) => ({ use: [tf.kits.rex()], on: { ... } })`. */
-export const api = (config: Config) => ({ config, kits: { rex: rexKit }, sh });
-export type Api = ReturnType<typeof api>;
-
 let actions: Partial<Actions> = {};
 let listeners: { from: string; on: NonNullable<Kit['on']> }[] = [];
 let queue: { name: keyof Events; data: any }[] = [];
 
-function install(hooks: Hooks): void {
+export function install(hooks: Hooks): void {
   const { use = [], ...own } = hooks;
   actions = {};
   listeners = [];
   for (const kit of [...use, own]) {
-    const from = kit === own ? 'hooks' : `kit ${kit.name ?? '(unnamed)'}`;
+    const from = kit === own ? 'config' : `kit ${kit.name ?? '(unnamed)'}`;
     for (const [known, given, what] of [[ACTIONS, kit.actions, 'action'], [EVENTS, kit.on, 'event']] as const) {
       for (const [name, f] of Object.entries(given ?? {})) {
         if (!Object.hasOwn(known, name)) throw new Error(`${from}: unknown ${what} "${name}" (${Object.keys(known).join(', ')})`);
@@ -120,18 +112,7 @@ function install(hooks: Hooks): void {
     if (kit.on) listeners.push({ from, on: kit.on });
   }
   const missing = Object.keys(ACTIONS).filter((a) => !(a in actions));
-  if (missing.length) throw new Error(`hooks: nothing handles ${missing.join(', ')}; use a kit, such as tf.kits.rex()`);
-}
-
-/** Loads the config's hooks file. Without one, taskflow runs in Rex as the kit does by default. */
-export async function loadHooks(c: Config): Promise<void> {
-  if (!c.hooks) return install({ use: [rexKit()] });
-  if (!existsSync(c.hooks)) throw new Error(`config: no hooks file at ${c.hooks}`);
-  const make = (await import(pathToFileURL(c.hooks).href)).default;
-  if (typeof make !== 'function') throw new Error(`${c.hooks} must export a default function: export default (tf) => ({ use: [tf.kits.rex()] })`);
-  const hooks = await make(api(c));
-  if (!hooks || typeof hooks !== 'object') throw new Error(`${c.hooks} returned no hooks`);
-  install(hooks);
+  if (missing.length) throw new Error(`config: nothing handles ${missing.join(', ')}; use a kit, such as tf.kits.rex()`);
 }
 
 export function act<K extends keyof Actions>(name: K, ...args: Parameters<Actions[K]>): ReturnType<Actions[K]> {

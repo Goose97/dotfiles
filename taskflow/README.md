@@ -3,7 +3,7 @@
 My agent workflow: a coordinator plans a graph of small tasks, implementers work in their own worktrees
 and Rex tabs, I review, a second model reviews adversarially, and each task lands as one commit on `feat/<flow>`.
 
-A preset in `config/config.json` says who does what. `peanut taskflow presets` lists them:
+A preset in the config says who does what. `peanut taskflow presets` lists them:
 
 | Preset | Coordinator | Implementers | Reviewer | Checker |
 |---|---|---|---|---|
@@ -36,7 +36,7 @@ The coordinator is wherever I start the skill, and a new flow takes the preset m
 tasks that haven't started. pi implementers get the repo's `.claude/skills` through `--skill`, since pi doesn't look there.
 
 Both my guided review (review-map) and the adversarial one run on the preset's reviewer. A Claude Code reviewer gets
-review-map from `reviewMapPlugin` with `--plugin-dir`, since it isn't installed there, and reviews adversarially with
+review-map from `reviewMapPlugin` with `--plugin-dir` if that is set, and otherwise needs the plugin installed. It reviews adversarially with
 `claude -p` limited to Read, Grep and Glob. For my review, the
 implementer's tab gets nvim with `:PrReview` on the left. `peanut taskflow review-map` in that tab
 adds review-map when I want it, in a minimized floating pane (cmd+b).
@@ -61,14 +61,36 @@ talk to it while it waits. The tool only switches on once the taskflow skill loa
 Each new flow gets a Rex session named after it. Importing its plan moves the coordinator's tab there, renamed to
 "coordinator", and the implementers' tabs open beside it.
 
-## Hooks
+## Config
 
-The core decides what happens to a task. Hooks decide where agents run and who hears about it, in the file that `hooks` in
-`config/config.json` names: `config/hooks.ts` for my setup. Without one, taskflow uses the Rex kit with its defaults, which
-show a plain `git diff` for the review and open review-map in view.
+taskflow reads `~/.config/taskflow/config.ts` (or the file in `TASKFLOW_CONFIG`). Only `repos` is required. The rest
+changes the defaults in `src/defaults.ts`, which need only Claude Code: objects merge, lists and other values replace, and
+`null` takes a default away. Node runs the file as it is, so there is nothing to build.
 
 ```ts
 export default (tf) => ({
+  repos: {
+    api: tf.recipes.pancakeApi({ path: '~/code/pancake-work-api' }),
+    client: tf.recipes.pancakeClient({ path: '~/code/pancake-work-client' }),
+    mine: { path: '~/code/mine', base: 'origin/main', setup: ['npm ci'], gate: ['npm run lint'] },
+  },
+  routing: { tiers: { low: ['haiku'] } },
+});
+```
+
+A recipe (`src/recipes/`) holds a repo's setup, checks and contract; what you pass replaces its parts. A repo's options are
+listed with `RepoConfig` in `src/config.ts`. Claude Code and pi each have an adapter in `src/harness/`, which is what
+another harness would need.
+
+## Hooks
+
+The core decides what happens to a task. Hooks decide where agents run and who hears about it. They go in the same config
+file. Without any, taskflow uses the Rex kit with its defaults, which show a plain `git diff` for the review and open
+review-map in view.
+
+```ts
+export default (tf) => ({
+  repos: { /* ... */ },
   use: [tf.kits.rex({ quietTabs: true })],
   actions: { 'review.open': ({ task, range, current }) => { /* ... */ return { pane: 'my-id', where: 'in my editor' }; } },
   on: { 'task.reported': ({ task }) => { tf.sh`say ${task.id} reported`; } },
@@ -91,16 +113,16 @@ Rex notifies whenever an agent's turn ends, which in a flow is mostly agents han
 mutes the tabs it runs in, the coordinator's and each implementer's, and unmutes one only while it waits on me: a plan
 to approve, a task to review, an escalated finding, the integration task, or something the coordinator flags with
 `needs-user`. `ls` shows what is waiting. This needs Remote Control on in Rex's settings (General); without it the tabs
-notify as before. `"quietTabs": false` in `config/config.json` turns it off.
+notify as before. `tf.kits.rex({ quietTabs: false })` turns it off.
 
 | Where | What |
 |---|---|
 | `skill/` | Coordinator, implementer and reviewer instructions. `install.sh` links it into `~/.claude/skills` and `~/.agents/skills` (pi) |
 | `src/` | The command and web UI, run by `bin/peanut` |
 | `src/hooks.ts`, `src/kits/` | The hook points, and the Rex kit |
-| `config/hooks.ts` | My hooks: nvim for reviews, review-map minimized |
+| `src/harness/`, `src/recipes/` | Claude Code and pi; the Pancake repos |
 | `config/matrix.json` | Category × complexity → what my review consists of |
-| `config/config.json` | Presets (harness and model per role), models, routing, prices, repos, worktree setup, checks |
+| `config/config.ts` | My config: repos, Gemini models and routing, nvim for reviews. `install.sh` links it to `~/.config/taskflow` |
 | `~/.local/state/taskflow` | SQLite state, plus specs, reports, packets and reviews as files |
 | `~/workspace/pancake-work/.worktrees` | One worktree per task. `feat/<flow>` has none: check it out in the repo itself when you want to run it |
 
@@ -109,4 +131,4 @@ throwaway git repos, with stand-ins for Rex and pi.
 
 - API tests share one database, so they run one at a time, behind the `api-test` lock. Tests I run by hand don't take it.
 - The client's SDK generator only downloads from a server. taskflow runs it unmodified, with a `curl` in front
-  that serves the contract snapshot (`applyContract` in `src/ops.ts`). If that script changes how it downloads, fix it there.
+  that serves the contract snapshot (`serveContract` in `src/recipes/pancake.ts`). If that script changes how it downloads, fix it there.
