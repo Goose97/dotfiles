@@ -11,8 +11,10 @@ import { type Config, flowDir, type Harness, type Preset, ROOT, taskDir } from '
 import { type Level, LEVELS, reviewFor } from './matrix.ts';
 import { muteTab } from './quiet.ts';
 import { paneOf } from './rex.ts';
+import { modelNamed, nameOf, route } from './routing.ts';
 import { git, logged, run, tryGit } from './sh.ts';
 import { event, type Finding, type Item, move, type Plan, type PlanTask, type Task, task, tasks, tx, withLock } from './store.ts';
+import { bare, claudeResult, collect, parseLog, record, type Usage } from './usage.ts';
 
 export const CLI = 'peanut taskflow';
 const REFS = join(ROOT, 'skill/references');
@@ -33,6 +35,46 @@ export function presetOf(db: DatabaseSync, c: Config, flow: string): Preset & { 
   const name = row.preset ?? c.defaultPreset;
   if (!c.presets[name]) throw new Error(`${flow} uses the preset "${name}", which config.json no longer has; pick another with plan import --preset`);
   return { name, ...c.presets[name] };
+}
+
+/**
+ * Gives each of the flow's tasks that hasn't started its implementer: the one the plan names, or a routed one. It is
+ * settled here, before the human approves the plan, so they see it. `again` forgets what was settled, for a new preset.
+ */
+export function assignModels(db: DatabaseSync, c: Config, plan: Plan, again: boolean): void {
+  const { implementer } = presetOf(db, c, plan.flow);
+  const set = (t: Task, m: Model | null, routed = 0) => db.prepare('UPDATE tasks SET harness = ?, model = ?, routed = ? WHERE flow = ? AND id = ?').run(m?.harness ?? null, m?.model ?? null, routed, t.flow, t.id);
+  const waiting = tasks(db, plan.flow).filter((t) => ['draft', 'planned'].includes(t.status) && t.category !== 'integration');
+  if (again) for (const t of waiting) set(t, null);
+  const open = (t: Task) => plan.tasks.find((p) => p.id === t.id);
+  for (const t of waiting) {
+    const named = open(t)?.implementer;
+    // An imported task may have changed category or complexity, so it is routed again.
+    if (named) set(t, modelNamed(c, named));
+    else if (implementer !== 'route') { if (open(t)) set(t, null); }
+    else if (open(t) || again) { set(t, null); set(t, route(db, c, t), 1); }
+  }
+}
+
+/**
+ * Changes a task's implementer. One that has started goes on in a new session of the new model, which reads the spec
+ * and the commits so far when the task is next sent back or unblocked.
+ */
+export function assign(db: DatabaseSync, c: Config, t: Task, name: string): string {
+  const m = modelNamed(c, name);
+  if (t.category === 'integration') throw new Error(`${ref(t)} is for the human`);
+  if (t.harness === m.harness && t.model === m.model) throw new Error(`${ref(t)} already has ${name}`);
+  const started = !['draft', 'planned'].includes(t.status);
+  if (started && !['reported', 'gate_failed', 'gate_passed', 'inbox', 'triage', 'approved', 'blocked'].includes(t.status)) throw new Error(`${ref(t)} is ${t.status}; assign another model once it is reported or blocked`);
+  if (started) {
+    tidy(t, () => collect(db, c, t.flow, t.id), 'usage not recorded');
+    closeTabs(db, t);
+  }
+  tx(db, () => {
+    db.prepare('UPDATE tasks SET harness = ?, model = ?, routed = 0, session_id = NULL WHERE flow = ? AND id = ?').run(m.harness, m.model, t.flow, t.id);
+    event(db, t.flow, t.id, 'assigned', `${t.model ?? 'preset'} -> ${m.model}`);
+  });
+  return `${ref(t)}: ${name} (${m.harness} ${m.model})${started ? '; it takes over at the next "changes" or "message"' : ''}`;
 }
 
 export function writeSpecs(plan: Plan): void {
@@ -238,14 +280,20 @@ function implementerArgv(t: Task, harness: Harness, model: string, session: stri
  */
 export function launch(db: DatabaseSync, c: Config, t: Task, message?: string | null): void {
   const { implementer } = presetOf(db, c, t.flow);
-  const harness = (t.harness ?? implementer.harness) as Harness;
-  const model = t.model ?? (harness === implementer.harness ? implementer.model : null);
+  // Planned before its flow had routing: pick now.
+  const preset = implementer === 'route' ? (t.model ? null : route(db, c, t)) : implementer;
+  const harness = (t.harness ?? preset?.harness) as Harness;
+  const model = t.model ?? (harness === preset?.harness ? preset.model : null);
   if (!model) throw new Error(`${ref(t)} runs in ${harness}, but has no model recorded`);
   const session = t.session_id ?? randomUUID();
-  const prompt = message !== undefined ? message : `Implement task ${ref(t)}. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, then start.`;
+  // Another model had this task before: the new session knows nothing of it.
+  const takesOver = !t.session_id && !!db.prepare('SELECT 1 FROM sessions WHERE flow = ? AND task = ?').get(t.flow, t.id);
+  const prompt = takesOver ? `You take over task ${ref(t)} from another agent. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, and read the work so far: \`git status\` and \`git log -p ${t.base_sha!.slice(0, 10)}..HEAD\`.${message ? ` Then: ${message}` : ' Then wait for instructions.'}`
+    : message !== undefined ? message : `Implement task ${ref(t)}. Run \`${CLI} brief ${ref(t)}\` for your instructions and the spec, then start.`;
   const block = openTab(tabName(t), t.worktree!, implementerArgv(t, harness, model, session, prompt));
   const window = paneOf(block)?.window ?? null;
   db.prepare('UPDATE tasks SET session_id = ?, block_id = ?, window_id = ?, harness = ?, model = ? WHERE flow = ? AND id = ?').run(session, block, window, harness, model, t.flow, t.id);
+  db.prepare('INSERT OR IGNORE INTO sessions VALUES (?, ?, ?, ?, ?)').run(t.flow, t.id, session, harness, model);
   event(db, t.flow, t.id, 'tab_opened', block);
   // An implementer's turn ends are for the coordinator. A tab opened with no message is one the human asked for.
   if (prompt !== null) muteTab(c, window, true);
@@ -271,7 +319,7 @@ export function report(db: DatabaseSync, t: Task, text: string): void {
   move(db, t, 'reported', head.slice(0, 10), { head_sha: head });
 }
 
-export function changes(db: DatabaseSync, c: Config, t: Task, text: string): void {
+export function changes(db: DatabaseSync, c: Config, t: Task, text: string): string | null {
   const dir = taskDir(t.flow, t.id);
   const n = readdirSync(dir).filter((f) => f.startsWith('feedback-')).length + 1;
   const file = join(dir, `feedback-${n}.md`);
@@ -282,6 +330,9 @@ export function changes(db: DatabaseSync, c: Config, t: Task, text: string): voi
   tidy(t, () => closeReview(db, t));
   if (tabAlive(t.block_id)) muteTab(c, t.window_id, true); // the human may have been reviewing there
   tell(db, c, t, `Run \`${CLI} feedback ${ref(t)}\`, address it, commit, and report again with \`${CLI} report ${ref(t)} --file -\`.`);
+  const up = c.routing?.escalate;
+  if (!up || n <= up.after || nameOf(c, t.harness, t.model) === up.to) return null;
+  return `${ref(t)} has come back ${n} times with ${bare(t.model ?? 'its model')}. If this round fails too, ask the user about "assign ${ref(t)} ${up.to}".`;
 }
 
 // ---------- checks ----------
@@ -535,8 +586,9 @@ const INPUT = '.taskflow-review';
  * Runs a model headless, with read-only tools, in a clean export of the task's commit: no .env, no build output.
  * `files` go into ${INPUT}/ there and are named in the prompt. The output is kept in `log`.
  */
-function askModel(t: Task, who: Model, files: Record<string, string>, instructions: string, minutes: number, log: string): string {
+function askModel(db: DatabaseSync, c: Config, t: Task, role: 'reviewer' | 'checker', who: Model, files: Record<string, string>, instructions: string, minutes: number, log: string): string {
   const tree = mkdtempSync(join(tmpdir(), 'taskflow-review-'));
+  const sessions = mkdtempSync(join(tmpdir(), 'taskflow-session-')); // pi reports its usage only in a session log
   try {
     const tar = join(tree, '.tree.tar');
     git(t.worktree!, 'archive', '-o', tar, t.head_sha!);
@@ -545,16 +597,27 @@ function askModel(t: Task, who: Model, files: Record<string, string>, instructio
     mkdirSync(join(tree, INPUT));
     for (const [name, text] of Object.entries(files)) writeFileSync(join(tree, INPUT, name), text);
     const paths = Object.keys(files).map((f) => `${INPUT}/${f}`);
-    // Read-only tools, no skills, MCP servers or saved session, in both harnesses.
+    // Read-only tools, no skills, MCP servers or kept session, in both harnesses.
     const [cmd, args, stdin] = who.harness === 'claude'
-      ? ['claude', ['-p', '--model', who.model, '--no-session-persistence', '--strict-mcp-config', '--disable-slash-commands', '--tools', 'Read,Grep,Glob'],
+      ? ['claude', ['-p', '--model', who.model, '--no-session-persistence', '--strict-mcp-config', '--disable-slash-commands', '--tools', 'Read,Grep,Glob', '--output-format', 'json'],
         `${paths.map((f) => `<file path="${f}">\n${read(join(tree, f))}\n</file>`).join('\n\n')}\n\n${instructions}`] as const
-      : ['pi', ['-p', '--no-session', '--no-skills', '--no-mcp', '--no-approve', '--model', who.model, '--tools', 'read,grep,find,ls', ...paths.map((f) => `@${f}`), instructions], undefined] as const;
+      : ['pi', ['-p', '--session-dir', sessions, '--no-skills', '--no-mcp', '--no-approve', '--model', who.model, '--tools', 'read,grep,find,ls', ...paths.map((f) => `@${f}`), instructions], undefined] as const;
+    const at = new Date();
     const r = spawnSync(cmd, [...args], { cwd: tree, input: stdin, encoding: 'utf8', timeout: minutes * 60_000, maxBuffer: 64 * 1024 * 1024 });
-    writeFileSync(log, `${r.stdout ?? ''}\n${r.stderr ?? ''}`);
+    const ms = Date.now() - at.getTime();
+    const claude = who.harness === 'claude' ? claudeResult(c, who.model, at.toISOString(), ms, r.stdout ?? '') : null;
+    const text = claude?.text ?? r.stdout ?? '';
+    writeFileSync(log, `${text}\n${r.stderr ?? ''}`);
+    // A failed run cost something too. Not knowing what must not lose the review.
+    tidy(t, () => {
+      const spent: Usage[] = claude ? (claude.usage ? [claude.usage] : [])
+        : (readdirSync(sessions, { recursive: true }) as string[]).filter((f) => f.endsWith('.jsonl')).flatMap((f) => parseLog(c, 'pi', readFileSync(join(sessions, f), 'utf8')));
+      const none: Usage = { at: at.toISOString(), ms, model: bare(who.model), turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: null };
+      for (const u of spent.length ? spent : [none]) record(db, t.flow, t.id, role, basename(log), u);
+    }, 'usage not recorded');
     if (r.error || r.status !== 0) throw new Error(`${who.harness} ${who.model} failed: ${r.error?.message ?? r.stderr.trim().slice(-500)}`);
-    return r.stdout;
-  } finally { rmSync(tree, { recursive: true, force: true }); }
+    return text;
+  } finally { for (const d of [tree, sessions]) rmSync(d, { recursive: true, force: true }); }
 }
 
 function lastJson(text: string, what: string): any {
@@ -576,7 +639,7 @@ export async function aiReview(db: DatabaseSync, c: Config, t: Task): Promise<Fi
   const round = t.round + 1;
   const { reviewer } = presetOf(db, c, t.flow);
   const files = { 'spec.md': spec(t), 'decisions.md': decisions(t), 'change.diff': diff(t, t.base_sha!) };
-  const out = askModel(t, reviewer, files, read(join(REFS, 'reviewer.md')), c.reviewer.timeoutMinutes, join(dir, `review-${round}.txt`));
+  const out = askModel(db, c, t, 'reviewer', reviewer, files, read(join(REFS, 'reviewer.md')), c.reviewer.timeoutMinutes, join(dir, `review-${round}.txt`));
   const findings = parseReview(out);
   tx(db, () => findings.forEach((f, i) => db.prepare('INSERT OR REPLACE INTO findings (flow, task, round, n, severity, file, line, summary, scenario) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(t.flow, t.id, round, i + 1, f.severity, f.file, f.line ?? null, f.summary, f.scenario)));
@@ -630,7 +693,7 @@ export function check(db: DatabaseSync, c: Config, t: Task): string {
     const open = findingsOf(db, t).filter((f) => f.status === 'open');
     if (!open.length) throw new Error(`${ref(t)} has no open findings`);
     files['findings.json'] = JSON.stringify(open.map(({ n, severity, file, line, summary, scenario }) => ({ n, severity, file, line, summary, scenario })), null, 2);
-    const out = askModel(t, checker, files, `${instructions}\n\nYour job this time: the findings.`, minutes, join(dir, `check-${n}.txt`));
+    const out = askModel(db, c, t, 'checker', checker, files, `${instructions}\n\nYour job this time: the findings.`, minutes, join(dir, `check-${n}.txt`));
     const verdicts = parseVerdicts(out, open.map((f) => f.n));
     event(db, t.flow, t.id, 'checked', `findings: ${verdicts.map((v) => `#${v.n} ${v.status}`).join(', ')}`);
     return verdicts.map((v) => `#${v.n} ${v.status}: ${v.reason}\n   (${open.find((f) => f.n === v.n)!.summary})`).join('\n');
@@ -645,7 +708,7 @@ export function check(db: DatabaseSync, c: Config, t: Task): string {
     const last = readdirSync(dir).filter((f) => /^check-\d+\.json$/.test(f)).sort((a, b) => parseInt(a.slice(6)) - parseInt(b.slice(6))).at(-1);
     if (last) files['last-check.json'] = read(join(dir, last));
   }
-  const out = askModel(t, checker, files, `${instructions}\n\nYour job this time: the work.`, minutes, join(dir, `check-${n}.txt`));
+  const out = askModel(db, c, t, 'checker', checker, files, `${instructions}\n\nYour job this time: the work.`, minutes, join(dir, `check-${n}.txt`));
   const r = parseCheck(out);
   writeFileSync(join(dir, `check-${n}.json`), JSON.stringify(r, null, 2));
   const planned = r.complexity === t.complexity ? '' : ` (planned ${t.complexity})`;
@@ -799,6 +862,7 @@ export function message(db: DatabaseSync, c: Config, t: Task, text: string): voi
 
 export function cleanup(db: DatabaseSync, c: Config, t: Task): void {
   if (!['integrated', 'cancelled'].includes(t.status)) throw new Error(`${ref(t)} is ${t.status}`);
+  tidy(t, () => collect(db, c, t.flow, t.id), 'usage not recorded'); // while the session logs are surely there
   // Tabs first: a shell left in a removed worktree fails at every prompt.
   closeTabs(db, t);
   if (t.worktree && existsSync(t.worktree)) git(c.repos[t.repo].path, 'worktree', 'remove', t.worktree);

@@ -47,6 +47,8 @@ export type Section = { title: string; text?: string; code?: string[]; lang?: st
 export type PlanTask = {
   id: string; repo: string; title: string; category: string; complexity: Level; sensitive?: boolean;
   deps?: string[]; goal: string; scope: { in: Item[]; out: Item[] }; sections?: Section[];
+  /** A name from the config's `models`, to choose the implementer instead of routing it. */
+  implementer?: string;
   done_when: string[]; stop_if?: string[]; tests?: string[]; notes?: Item[];
 };
 export type Plan = { flow: string; title: string; questions?: string[]; tasks: PlanTask[] };
@@ -77,6 +79,12 @@ export function open(): DatabaseSync {
       flow TEXT NOT NULL, task TEXT NOT NULL, round INTEGER NOT NULL, n INTEGER NOT NULL, severity TEXT NOT NULL,
       file TEXT NOT NULL, line INTEGER, summary TEXT NOT NULL, scenario TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'open', reason TEXT, PRIMARY KEY (flow, task, round, n));
+    CREATE TABLE IF NOT EXISTS sessions (
+      flow TEXT NOT NULL, task TEXT NOT NULL, session_id TEXT NOT NULL, harness TEXT, model TEXT, PRIMARY KEY (flow, task, session_id));
+    CREATE TABLE IF NOT EXISTS usage (
+      flow TEXT NOT NULL, task TEXT NOT NULL, role TEXT NOT NULL, source TEXT NOT NULL, at TEXT NOT NULL, ms INTEGER NOT NULL, model TEXT NOT NULL,
+      turns INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cost REAL,
+      PRIMARY KEY (flow, task, role, source, at, model));
     CREATE TABLE IF NOT EXISTS locks (name TEXT PRIMARY KEY, pid INTEGER NOT NULL);
   `);
   // Databases from before presets: their flows use the default preset, and their tasks the implementer it names.
@@ -86,6 +94,10 @@ export function open(): DatabaseSync {
   for (const col of ['coordinator_block', 'announced', 'needs_user']) if (!has('flows', col)) db.exec(`ALTER TABLE flows ADD COLUMN ${col} TEXT`);
   if (!has('flows', 'coordinator_muted')) db.exec('ALTER TABLE flows ADD COLUMN coordinator_muted INTEGER NOT NULL DEFAULT 0');
   for (const col of ['harness', 'model', 'window_id', 'checked_sha']) if (!has('tasks', col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`);
+  // Whether routing chose the model, so that routing balances only its own choices.
+  if (!has('tasks', 'routed')) db.exec('ALTER TABLE tasks ADD COLUMN routed INTEGER NOT NULL DEFAULT 0');
+  // And from before sessions had a table, when a task had only one.
+  db.exec('INSERT OR IGNORE INTO sessions SELECT flow, id, session_id, harness, model FROM tasks WHERE session_id IS NOT NULL');
   return db;
 }
 

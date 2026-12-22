@@ -1,11 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT } from './config.ts';
 
 export const LEVELS = ['low', 'medium', 'high'] as const;
 export type Level = (typeof LEVELS)[number];
 type Row = { check: string[] } & Record<Level, string[]>;
-const matrix: Record<string, Row> = JSON.parse(readFileSync(join(ROOT, 'config/matrix.json'), 'utf8')).categories;
+const matrix: Record<string, Row> = JSON.parse(readFileSync(join(import.meta.dirname, '../config/matrix.json'), 'utf8')).categories;
 
 export const CATEGORIES = Object.keys(matrix);
 

@@ -31,6 +31,12 @@ You run in Claude Code or in pi. The flow's preset says who implements its tasks
 user names one ("use the pi preset"), pass `--preset NAME`. On an existing flow that changes it for tasks not started
 yet; started ones keep their implementer. Name the preset when you show the plan.
 
+Most presets route: the import gives each task a small or a large model by its complexity and category, and `ls` shows
+which. So **rate complexity honestly**: it decides who does the work, and a small model needs a spec that leaves nothing
+to guess. Don't pick models yourself, since taking turns is what makes them comparable. When the user names one, use
+`assign REF MODEL`, or `implementer` in the plan. When they ask how the models do, run `peanut taskflow stats`, and say how
+few tasks a number rests on.
+
 Where this skill says to run something in the background:
 
 - **Claude Code:** run it as a background command, as written.
@@ -101,7 +107,7 @@ Write a plan as JSON (format in `references/plan.md`), then `peanut taskflow pla
 - Mark anything touching auth, payments or data deletion `sensitive`.
 - Give every task test commands that prove its `done_when`. Wrap nothing in locks; the gate does that.
 
-Show the user the graph, the category and complexity of each task, the preset, and open questions, and say
+Show the user the graph, the category, complexity and model of each task, the preset, and open questions, and say
 that the specs are open in the browser. Then stop and wait for approval.
 
 ## 2. Dispatch
@@ -144,6 +150,9 @@ without costing the user time:
 
 - **changes:** send its points with `changes REF --file FILE`, the file it names. Leave out a point the plan or a
   user decision makes wrong.
+- **It keeps coming back:** `changes` says when a task has had enough rounds that another model may be cheaper. If the
+  next round fails too, ask the user, with `needs-user`, whether to move it. If they agree, run `assign REF MODEL` as
+  suggested, then `changes` as usual: the new model reads the spec and the work so far.
 - **submit:** it rates complexity from the real diff and writes the summary to a file. Run
   `peanut taskflow submit REF --complexity L --file FILE` as it prints it. The packet shows you the summary: where it
   leaves you unsure, read the lines it points to, not the whole diff, and submit your corrected summary instead.

@@ -2,12 +2,14 @@ import { mkdirSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs, styleText } from 'node:util';
 import { spawn, spawnSync } from 'node:child_process';
-import { choosePreset, currentHarness, flowDir, loadConfig, stateDir, taskDir } from './config.ts';
+import { choosePreset, currentHarness, flowDir, loadConfig, type Preset, stateDir, taskDir } from './config.ts';
 import { LEVELS, type Level } from './matrix.ts';
 import * as ops from './ops.ts';
 import * as quiet from './quiet.ts';
 import { openFlowSession } from './rex.ts';
+import { modelNamed, nameOf } from './routing.ts';
 import { startUi } from './server.ts';
+import { type Group, GROUPS, table, taskStats } from './stats.ts';
 import { event, importPlan, move, open, type Plan, type Task, task, tasks, tx, withLock } from './store.ts';
 
 const HELP = `peanut taskflow: plan, dispatch, review and integrate agent tasks. REF is FLOW/TASK; "-" reads stdin.
@@ -16,7 +18,9 @@ Plan        plan import PLAN.json [--preset NAME]   add or replace draft tasks. 
                                              reviews: for a new flow, by default the one made for the harness running
                                              this; for an existing one, --preset changes it for tasks not started yet.
                                              A new flow gets a Rex session of its name, and this tab moves there
-            presets                          the presets in config.json
+            presets                          the presets in config.json, the models and which tasks they get
+            assign REF MODEL                 another implementer. A started task goes on in a new session, with the
+                                             next changes or message
             plan approve FLOW --quote TEXT   the human approved every draft task
             ls [FLOW] [--json]               every flow and its tasks, and the user's notes
             show REF [--json]                a task's commits, tab, files and findings; --json: every field
@@ -51,6 +55,8 @@ Integrate   integrate REF --file MSG|-       rebase, recheck, one squashed commi
             contract apply REF               move a task to the latest contract
             contract ack REF --reason TEXT   an integrated task needs no change for it
             cancel REF --quote TEXT          then cleanup REF removes the worktree and tab
+Learn       stats [FLOW] [--by model|complexity|category|task] [--json]   cost, time, rounds and findings per model,
+                                             over integrated tasks
 UI          ui [FLOW] [--open] [--port N] [--detach]   keeps running; says so and exits if it is already up.
                                              --detach: runs on by itself, for harnesses without background commands`;
 
@@ -62,7 +68,7 @@ const { positionals: [cmd, ...args], values: o } = parseArgs({
   allowPositionals: true,
   options: {
     quote: { type: 'string' }, file: { type: 'string' }, reason: { type: 'string' }, since: { type: 'string' }, minutes: { type: 'string' },
-    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, preset: { type: 'string' }, detach: { type: 'boolean' }, open: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean', short: 'f' }, 'no-check': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    complexity: { type: 'string' }, 'behavior-unchanged': { type: 'string' }, port: { type: 'string' }, by: { type: 'string' }, preset: { type: 'string' }, detach: { type: 'boolean' }, open: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean', short: 'f' }, 'no-check': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   },
 });
 
@@ -76,7 +82,7 @@ const body = () => {
 };
 
 /** Commands with which the coordinator acts on what the user told it, which settles a needs-user. */
-const ANSWERS = ['note', 'message', 'plan', 'accept', 'takeover', 'cancel', 'drop', 'triage', 'integrate', 'resume'];
+const ANSWERS = ['note', 'message', 'plan', 'accept', 'takeover', 'cancel', 'drop', 'triage', 'integrate', 'resume', 'assign'];
 
 async function main(): Promise<void> {
   if (!cmd || o.help || cmd === 'help') return console.log(HELP);
@@ -102,8 +108,10 @@ async function main(): Promise<void> {
         const plan: Plan = JSON.parse(readFileSync(need(args[1], 'PLAN.json'), 'utf8'));
         const isNew = !db.prepare('SELECT 1 FROM flows WHERE id = ?').get(plan.flow);
         const preset = isNew || o.preset ? choosePreset(c, o.preset) : null;
+        for (const p of plan.tasks ?? []) if (p.implementer) modelNamed(c, p.implementer);
         importPlan(db, plan, Object.keys(c.repos));
         if (preset) db.prepare('UPDATE flows SET preset = ? WHERE id = ?').run(preset, plan.flow);
+        ops.assignModels(db, c, plan, !!preset);
         quiet.coordinatorIsHere(db, c, plan.flow);
         mkdirSync(flowDir(plan.flow), { recursive: true });
         ops.writeSpecs(plan);
@@ -130,9 +138,19 @@ async function main(): Promise<void> {
       const here = currentHarness();
       for (const [name, p] of Object.entries(c.presets)) {
         const marks = [name === c.defaultPreset && 'default', p.coordinator === here && `made for this harness (${here})`].filter(Boolean).join(', ');
-        console.log(`${name.padEnd(10)} coordinator ${p.coordinator} · implementer ${p.implementer.harness} ${p.implementer.model} · reviewer ${p.reviewer.harness} ${p.reviewer.model} · checker ${p.checker.harness} ${p.checker.model}${marks ? `  (${marks})` : ''}`);
+        console.log(`${name.padEnd(10)} coordinator ${p.coordinator} · implementer ${implementerOf(p)} · reviewer ${p.reviewer.harness} ${p.reviewer.model} · checker ${p.checker.harness} ${p.checker.model}${marks ? `  (${marks})` : ''}`);
       }
+      if (c.models) console.log(`models: ${Object.entries(c.models).map(([n, m]) => `${n} (${m.harness} ${m.model})`).join(', ')}`);
+      if (c.routing) console.log(`routing: ${LEVELS.map((l) => `${l}: ${c.routing!.tiers[l].join(' or ')}`).join(' · ')} · as high: sensitive, ${c.routing.alwaysHigh.join(', ')}`);
       return;
+    }
+    case 'assign': return console.log(ops.assign(db, c, t(), need(args[1], 'MODEL')));
+    case 'stats': {
+      const by = (o.by ?? 'model') as Group;
+      if (!GROUPS.includes(by)) throw new Error(`--by is ${GROUPS.join(', ')}`);
+      if (args[0]) tasks(db, args[0]); // the flow exists
+      const all = taskStats(db, c, args[0]);
+      return console.log(o.json ? JSON.stringify(all, null, 2) : table(all, by));
     }
     case 'show': {
       const x = t();
@@ -202,7 +220,12 @@ async function main(): Promise<void> {
     case 'review-map': return console.log(ops.openMap(db, c, args[0] ? t() : ops.taskHere(db), o.force));
     case 'review': return console.log(ops.openReview(db, c, t()));
     case 'accept': ops.accept(db, t(), need(o.quote, '--quote')); return done(args[0]);
-    case 'changes': ops.changes(db, c, t(), body()); return done(args[0]);
+    case 'changes': {
+      const hint = ops.changes(db, c, t(), body());
+      done(args[0]);
+      if (hint) console.log(hint);
+      return;
+    }
     case 'takeover': ops.takeover(db, c, t()); return done(args[0]);
     case 'drop': return console.log(ops.drop(db, t(), need(o.quote, '--quote')));
     case 'ai-review': {
@@ -251,10 +274,10 @@ async function main(): Promise<void> {
 
   function printFlow(flow: string): void {
     const p = ops.presetOf(db, c, flow);
-    console.log(`\n${styleText('bold', flow)}  preset ${p.name}: implementer ${p.implementer.harness} ${p.implementer.model}, reviewer ${p.reviewer.model}`);
+    console.log(`\n${styleText('bold', flow)}  preset ${p.name}: implementer ${implementerOf(p)}, reviewer ${p.reviewer.model}`);
     for (const x of tasks(db, flow)) {
       const flags = [x.ready && 'READY', x.stale && 'STALE CONTRACT', x.sensitive && 'sensitive'].filter(Boolean).join(' ');
-      console.log(`  ${x.id.padEnd(14)} ${styleText(color(x), x.status.padEnd(12))} ${x.repo.padEnd(7)} ${`${x.category}/${x.actual_complexity ?? x.complexity}`.padEnd(19)} ${x.title}${x.deps.length ? `  ← ${x.deps.join(', ')}` : ''} ${flags}`);
+      console.log(`  ${x.id.padEnd(14)} ${styleText(color(x), x.status.padEnd(12))} ${x.repo.padEnd(7)} ${`${x.category}/${x.actual_complexity ?? x.complexity}`.padEnd(19)} ${c.models ? `${nameOf(c, x.harness, x.model) ?? (x.model ? x.model.replace(/^.*\//, '') : '-')}`.padEnd(8) : ''}${x.title}${x.deps.length ? `  ← ${x.deps.join(', ')}` : ''} ${flags}`);
     }
     const notes = ops.notes(flow);
     const waiting = quiet.needs(db, flow).filter((n) => n.key !== quiet.FINISHED);
@@ -262,6 +285,8 @@ async function main(): Promise<void> {
     if (notes) console.log(`  notes:\n${notes.replace(/^/gm, '    ')}`);
   }
 }
+
+const implementerOf = (p: Preset) => (p.implementer === 'route' ? 'by task' : `${p.implementer.harness} ${p.implementer.model}`);
 
 /** Starts the UI in a process of its own and returns once it says where it is, or why it couldn't start. */
 async function detachUi(args: string[]): Promise<void> {

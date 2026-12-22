@@ -54,7 +54,8 @@ exit 0\n`);
   writeFileSync(join(root, 'config.json'), JSON.stringify(config));
   // Whatever harness and pane run the tests must not pick the preset or be the coordinator.
   const { CLAUDECODE: _c, PI_CODING_AGENT: _p, REX_BLOCK: _b, ...outer } = process.env;
-  const env: NodeJS.ProcessEnv = { ...outer, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.json'), TASKFLOW_STATE: join(root, 'state'), REX_SESSION: 's' };
+  const env: NodeJS.ProcessEnv = { ...outer, PATH: `${bin}${delimiter}${process.env.PATH}`, TASKFLOW_CONFIG: join(root, 'config.json'), TASKFLOW_STATE: join(root, 'state'),
+    TASKFLOW_CLAUDE_LOGS: join(root, 'claude-logs'), TASKFLOW_PI_LOGS: join(root, 'pi-logs'), REX_SESSION: 's' };
   const cli = (args: string[], input = '', extra: NodeJS.ProcessEnv = {}) => spawnSync(CLI, ['taskflow', ...args], { env: { ...env, ...extra }, input, encoding: 'utf8' });
   const ok = (args: string[], input?: string, extra?: NodeJS.ProcessEnv) => { const r = cli(args, input, extra); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`); return r.stdout; };
   const fails = (args: string[], why: RegExp, input?: string) => { const r = cli(args, input); assert.notEqual(r.status, 0, args.join(' ')); assert.match(r.stderr, why); };
@@ -305,7 +306,7 @@ test('a Claude Code reviewer runs review-map and the AI review', () => {
   f.review([FINDING]);
   assert.match(f.ok(['ai-review', 'f/A1']), /#1 \[high\] file:1 s/);
   assert.equal(readFileSync(join(f.root, 'claude-args.txt'), 'utf8').trim(),
-    '-p --model cm --no-session-persistence --strict-mcp-config --disable-slash-commands --tools Read,Grep,Glob');
+    '-p --model cm --no-session-persistence --strict-mcp-config --disable-slash-commands --tools Read,Grep,Glob --output-format json');
   const stdin = readFileSync(join(f.root, 'claude-stdin.txt'), 'utf8');
   assert.match(stdin, /<file path=".taskflow-review\/change.diff">\n[\s\S]*\+one[\s\S]*You are reviewing a change/);
   const saw = readFileSync(join(f.root, 'claude-saw.txt'), 'utf8');
@@ -355,7 +356,7 @@ test('check reads the work for the coordinator, then only what changed, then the
   assert.match(back, /f\/A1: changes \(read the whole task\)\n- a:1 misses done_when\nto send them: changes f\/A1 --file (\S+)/);
   assert.equal(readFileSync(back.match(/--file (\S+)/)![1], 'utf8'), '- a:1 misses done_when\n');
   assert.equal(readFileSync(join(f.root, 'claude-args.txt'), 'utf8').trim(),
-    '-p --model ck --no-session-persistence --strict-mcp-config --disable-slash-commands --tools Read,Grep,Glob');
+    '-p --model ck --no-session-persistence --strict-mcp-config --disable-slash-commands --tools Read,Grep,Glob --output-format json');
   assert.match(stdin(), /<file path=".taskflow-review\/decisions.md">\n- Only workspace admins approve[\s\S]*<file path=".taskflow-review\/report.md">\ndone[\s\S]*You read a task's work[\s\S]*Your job this time: the work\.$/);
   assert.doesNotMatch(stdin(), /path=".taskflow-review\/since-last-check/);
   assert.ok(!/^\.env$/m.test(readFileSync(join(f.root, 'claude-saw.txt'), 'utf8')));
@@ -510,4 +511,89 @@ test("a new flow gets its own Rex session, with the coordinator's tab in it", ()
   assert.match(log, /^kill new-s$/m);
   assert.doesNotMatch(log, /window rename/);
   assert.equal(g.status('A1').status, 'draft');
+});
+
+test('tasks are routed by tier, and a task can move to another model', () => {
+  const f = setup();
+  const config = { ...f.config, models: { small: { harness: 'claude', model: 's1' }, tiny: { harness: 'pi', model: 'g/t1' }, big: { harness: 'claude', model: 'b1' } },
+    routing: { tiers: { low: ['small', 'tiny'], medium: ['small'], high: ['big'] }, alwaysHigh: ['contract'], escalate: { to: 'big', after: 1 } } } as any;
+  config.presets.claude.implementer = 'route';
+  writeFileSync(join(f.root, 'config.json'), JSON.stringify(config));
+  const model = (id: string) => f.status(id).model;
+  f.ok(f.plan([
+    { id: 'A1', repo: 'api', category: 'logic' }, { id: 'A2', repo: 'api', category: 'logic' }, { id: 'A3', repo: 'api', category: 'ui' },
+    { id: 'S1', repo: 'api', category: 'logic', sensitive: true }, { id: 'C1', repo: 'api', category: 'contract' },
+    { id: 'N1', repo: 'api', category: 'logic', implementer: 'big' }, { id: 'I1', repo: 'api', category: 'integration' },
+  ]));
+  assert.deepEqual(['A1', 'A2', 'A3', 'S1', 'C1', 'N1', 'I1'].map(model), ['s1', 'g/t1', 's1', 'b1', 'b1', 'b1', null]);
+  f.fails(f.plan([{ id: 'A4', repo: 'api', category: 'logic', implementer: 'nope' }]), /unknown model "nope"/);
+  // A model given by name doesn't count towards the balance: big got N1 that way.
+  assert.match(f.ok(['assign', 'f/A2', 'small']), /f\/A2: small/);
+  f.ok(f.plan([{ id: 'A5', repo: 'api', category: 'logic' }]));
+  assert.equal(model('A5'), 'g/t1', 'logic has one routed task with small and none with tiny');
+
+  f.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  f.ok(['start', 'f/A1']);
+  const old = f.status('A1').session_id;
+  f.fails(['assign', 'f/A1', 'big'], /is running/);
+  f.work('api', 'A1', 'echo x >> file');
+  assert.doesNotMatch(f.ok(['changes', 'f/A1', '--file', '-'], 'again'), /assign/);
+  f.work('api', 'A1', 'echo y >> file');
+  assert.match(f.ok(['changes', 'f/A1', '--file', '-'], 'again'), /come back 2 times with s1.*"assign f\/A1 big"/);
+  f.work('api', 'A1', 'echo z >> file');
+  f.ok(['assign', 'f/A1', 'big']);
+  f.ok(['changes', 'f/A1', '--file', '-'], 'again');
+  assert.notEqual(f.status('A1').session_id, old);
+  assert.match(readFileSync(join(f.root, 'rex.log'), 'utf8'), /claude --model b1 .*--session-id .*You take over task f\/A1.*taskflow brief f\/A1.*taskflow feedback f\/A1/);
+});
+
+test('stats count what each harness logged, and credit the model that started the task', () => {
+  const f = setup();
+  const config = { ...f.config, prices: { m1: { input: 1, output: 10, cacheRead: 0.1, cacheWrite1h: 2, over: { tokens: 1000, input: 100, output: 100, cacheRead: 100 } }, p1: { input: 1, output: 1, cacheRead: 0 } } } as any;
+  config.presets.claude.implementer.model = 'm1';
+  config.presets.pi.implementer.model = 'antigravity/p1';
+  config.presets.pi.reviewer = config.presets.claude.reviewer;
+  writeFileSync(join(f.root, 'config.json'), JSON.stringify(config));
+  const log = (dir: string, name: string, lines: object[]) => { mkdirSync(join(f.root, dir, 'wt'), { recursive: true }); writeFileSync(join(f.root, dir, 'a-file'), ''); writeFileSync(join(f.root, dir, 'wt', name), lines.map((l) => JSON.stringify(l)).join('\n') + '\n{"cut'); };
+  const at = (s: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, s)).toISOString();
+  const run = (id: string, preset: string) => { f.ok([...f.plan([{ id, repo: 'api', category: 'logic' }]), '--preset', preset]); f.ok(['plan', 'approve', 'f', '--quote', 'go']); f.ok(['start', `f/${id}`]); };
+  const stats = (id: string) => JSON.parse(f.ok(['stats', 'f', '--json'])).find((s: any) => s.task === `f/${id}`);
+
+  run('A1', 'claude');
+  const says = (id: string, s: number, usage: object) => ({ type: 'assistant', timestamp: at(s), message: { id, model: 'm1', usage } });
+  const small = { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 200, cache_creation_input_tokens: 50, cache_creation: { ephemeral_1h_input_tokens: 50 } };
+  log('claude-logs', `${f.status('A1').session_id}.jsonl`, [
+    { type: 'user', timestamp: at(0), message: { content: 'go' } }, says('x', 10, small), says('x', 11, small), // one message, logged twice
+    { type: 'user', timestamp: at(20), message: { content: [{ type: 'tool_result' }] } }, says('y', 60, { input_tokens: 2000, output_tokens: 0 }),
+  ]);
+  f.work('api', 'A1', 'echo x >> file');
+  f.land('A1');
+  const a = stats('A1');
+  assert.equal(a.model, 'm1');
+  assert.deepEqual([a.turns, a.workMinutes, a.tokens, a.attempts, a.firstGate, a.lines], [2, 1, { input: 2100, output: 10, cacheRead: 200, cacheWrite: 50 }, 1, true, 1]);
+  assert.equal(a.implementCost.toFixed(6), ((100 + 100 + 20 + 100 + 200_000) / 1e6).toFixed(6), 'the long prompt costs the higher rate');
+  assert.equal(a.totalCost, null, 'the stand-in reviewer says nothing about its usage');
+
+  // Antigravity puts a run's tokens on its last message; what comes before is noise, and a run cut short has none.
+  run('A2', 'pi');
+  const pi = (id: string, s: number, stopReason: string, input: number, output: number) => ({ type: 'message', id, timestamp: at(s), message: { role: 'assistant', provider: 'antigravity', model: 'p1', stopReason, usage: { input, output, cacheRead: 0, cacheWrite: 0 } } });
+  const user = (s: number) => ({ type: 'message', timestamp: at(s), message: { role: 'user' } });
+  log('pi-logs', `x_${f.status('A2').session_id}.jsonl`, [user(0), pi('a', 5, 'toolUse', 999, 999), pi('b', 30, 'stop', 500, 100), user(40), pi('c', 50, 'toolUse', 999, 999)]);
+  f.work('api', 'A2', 'echo y >> file');
+  f.land('A2');
+  const b = stats('A2');
+  assert.deepEqual([b.model, b.turns, b.tokens.input, b.tokens.output, b.implementCost, b.costPartial], ['p1', 3, 500, 100, 600 / 1e6, true]);
+  assert.match(f.ok(['stats', '--by', 'complexity']), /^low +p1 +1 .*\$0\.00\+/m);
+  f.fails(['stats', '--by', 'color'], /--by is/);
+
+  // The reviewer's own account of a headless run.
+  const g = setup();
+  g.ok([...g.plan([{ id: 'A1', repo: 'api', category: 'logic' }]), '--preset', 'pi']);
+  g.ok(['plan', 'approve', 'f', '--quote', 'go']);
+  g.ok(['start', 'f/A1']);
+  g.work('api', 'A1', 'echo x >> file');
+  g.ok(['gate', 'f/A1', '--no-check']); g.ok(['submit', 'f/A1', '--complexity', 'low', '--file', '-'], 'sum'); g.ok(['accept', 'f/A1', '--quote', 'ok']);
+  writeFileSync(join(g.root, 'review.json'), JSON.stringify({ type: 'result', result: '{"verdict":"pass","findings":[]}', num_turns: 3, total_cost_usd: 0.25, usage: { input_tokens: 1, output_tokens: 2 }, modelUsage: { cm: {} } }));
+  g.ok(['ai-review', 'f/A1']); g.ok(['integrate', 'f/A1', '--file', '-'], 'feat: a');
+  assert.equal(JSON.parse(g.ok(['stats', '--json']))[0].reviewCost, 0.25);
 });

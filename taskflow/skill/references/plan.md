@@ -38,6 +38,8 @@
 - `category`: `contract`, `migration`, `logic`, `ui`, `mechanical`, `integration`. Outside `api`, `contract`
   is only a label for the review: nothing is exported
 - `complexity`: `low`, `medium`, `high`. `mechanical` + `high` is refused: split it
+- `implementer`: leave it out, and routing picks a model from the category and complexity. Name one from
+  `peanut taskflow presets` only when the user asked for it
 - `sections`: anything else the task needs, such as a wire shape, rules or a list of call sites. Each has a
   `title` and any of `text`, `code` (a list of lines) and `items`
 - `tests` run with bash from the worktree root, and must pass before the user sees the task

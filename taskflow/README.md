@@ -7,8 +7,29 @@ A preset in `config/config.json` says who does what. `peanut taskflow presets` l
 
 | Preset | Coordinator | Implementers | Reviewer | Checker |
 |---|---|---|---|---|
-| `claude` (default) | Claude Code | Claude Code, `opus` | pi, Gemini | Claude Code, `claude-opus-5-5` |
-| `pi` | pi | pi, Gemini | Claude Code, `claude-opus-5-5` | Claude Code, `claude-opus-5-5` |
+| `claude` (default) | Claude Code | by task | Claude Code, `claude-opus-5-5` | Claude Code, `claude-opus-5-5` |
+| `pi` | pi | by task | Claude Code, `claude-opus-5-5` | Claude Code, `claude-opus-5-5` |
+| `opus` | Claude Code | Claude Code, `claude-opus-5-6` | pi, Gemini | Claude Code, `claude-opus-5-5` |
+
+"By task" means `routing` in the config picks the model when the plan is imported, so I see it before I approve:
+
+| Tier | Models |
+|---|---|
+| low | Sonnet, Gemini Helium |
+| medium, high, sensitive, contract, migration | Opus, Gemini Neon |
+
+A tier's models take turns within each category, so they get the same kinds of tasks. A plan task can name its
+`implementer`, and `peanut taskflow assign REF MODEL` changes it, also after it started: the new model goes on in a new
+session. After two rounds of fixes taskflow suggests moving the task to Opus. Both routing presets share one reviewer,
+because a different reviewer finds different things and the models couldn't be compared.
+
+`peanut taskflow stats` shows what each model cost and how it did: dollars, time, rounds, turns, tokens, first-gate pass
+rate, and findings. `--by complexity`, `category` or `task` splits it, `--json` has every field. A task that moved to
+another model counts for the one that started it, with everything it cost. Implementers' numbers come from the session
+logs of Claude Code and pi, copied to the database before cleanup; the reviewer's and checker's are recorded as they
+run (`src/usage.ts`). Dollars use the list `prices` in the config, so update those when they change. The Antigravity
+bridge logs tokens only when a run ends, so a run cut short is missing and its cost gets a `+`. Its turns count tool
+calls and Claude's count messages, so compare turns only within a family.
 
 The coordinator is wherever I start the skill, and a new flow takes the preset made for that harness; `plan import
 --preset NAME` picks another. A task keeps the implementer it started with, so changing a flow's preset only affects
@@ -51,7 +72,7 @@ notify as before. `"quietTabs": false` in `config/config.json` turns it off.
 | `skill/` | Coordinator, implementer and reviewer instructions. `install.sh` links it into `~/.claude/skills` and `~/.agents/skills` (pi) |
 | `src/` | The command and web UI, run by `bin/peanut` |
 | `config/matrix.json` | Category × complexity → what my review consists of |
-| `config/config.json` | Presets (harness and model per role), repos, worktree setup, checks |
+| `config/config.json` | Presets (harness and model per role), models, routing, prices, repos, worktree setup, checks |
 | `~/.local/state/taskflow` | SQLite state, plus specs, reports, packets and reviews as files |
 | `~/workspace/pancake-work/.worktrees` | One worktree per task. `feat/<flow>` has none: check it out in the repo itself when you want to run it |
 
