@@ -40,6 +40,7 @@ export default (tf: Api): UserConfig => ({
     peanut: {
       path: '~/workspace/personal/peanut',
       base: 'main',
+      seed: ['build', '.dart_tool'],
       setup: ['[ ! -f mise.toml ] || mise trust -q mise.toml', '[ ! -f pubspec.yaml ] || mise exec flutter@3.47.8 -- flutter pub get'],
       gate: [tf.recipes.dartFormat('flutter@3.47.8')],
     },
