@@ -40,9 +40,11 @@ export default (tf: Api): UserConfig => ({
     peanut: {
       path: '~/workspace/personal/peanut',
       base: 'main',
-      seed: ['build', '.dart_tool'],
+      // Not `build`: its Xcode output holds the path it was built at and fails to build in a worktree.
+      seed: ['.dart_tool'],
       setup: ['[ ! -f mise.toml ] || mise trust -q mise.toml', '[ ! -f pubspec.yaml ] || mise exec flutter@3.47.8 -- flutter pub get'],
       gate: [tf.recipes.dartFormat('flutter@3.47.8')],
+      implementerNotes: ['Before you commit, format the Dart files you changed: `mise exec flutter@3.47.8 -- dart format FILE...`. The checks refuse unformatted files.'],
     },
   },
 
