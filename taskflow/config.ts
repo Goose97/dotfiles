@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import type { Api, UserConfig } from '../../workspace/pancake-work/pancake-work-skills/plugins/taskflow/src/load.ts';
 
 const work = join(homedir(), 'workspace/pancake-work');
-const reviewMap = `${work}/pancake-work-skills/plugins/review-map`;
+/** What review-map runs on, whatever the preset's reviewer is. */
+const REVIEW_MAP_MODEL = 'antigravity/gemini-4-neon';
 
 /** My taskflow (pancake-work-skills/plugins/taskflow), linked from ~/.config/taskflow/config.ts. */
 export default (tf: Api): UserConfig => ({
@@ -19,14 +20,11 @@ export default (tf: Api): UserConfig => ({
   reviewCommands: {
     'review-map': {
       help: 'guided walkthrough of the change by review-map, in a floating pane that cmd+b shows and hides',
-      run: ({ task, label, tab, base, reviewer, current }) => {
+      run: ({ task, label, tab, base, current }) => {
         const request = `--local --base ${base}. The intent is stated in the spec that \`taskflow spec ${task.flow}/${task.id}\` prints. Don't change any files in this repository.`;
         const name = `review-${task.flow}-${task.id}`;
-        const argv = reviewer.harness === 'claude'
-          // Claude Code gets the plugin for this session only; its skill is then named after the plugin.
-          ? ['claude', '--model', reviewer.model, '--name', name, '--plugin-dir', reviewMap, '--', `/review-map:review-map ${request}`]
-          // pi has it as a package. --no-approve ignores the repo's own pi files, so pi doesn't ask to trust each worktree.
-          : ['pi', '--no-approve', '--model', reviewer.model, '--name', name, '--', `/skill:review-map ${request}`];
+        // pi has review-map as a package. --no-approve ignores the repo's own pi files, so pi doesn't ask to trust each worktree.
+        const argv = ['pi', '--no-approve', '--model', REVIEW_MAP_MODEL, '--name', name, '--', `/skill:review-map ${request}`];
         // The pane's name is what cmd+b looks for (toggle_float in system/rex/init.lua).
         return { pane: current ?? tf.rex.float({ tab, cwd: task.worktree!, name: 'review', argv, minimized: true }), where: `in the tab "${label}"; cmd+b shows and hides it` };
       },
@@ -35,8 +33,10 @@ export default (tf: Api): UserConfig => ({
 
   worktreeRoot: `${work}/.worktrees`,
   repos: {
-    api: tf.recipes.pancakeApi({ path: `${work}/pancake-work-api` }),
+    // Local develop for now: it holds the Dynamic Fields commit that isn't on origin yet. Drop `base` once it is pushed.
+    api: tf.recipes.pancakeApi({ path: `${work}/pancake-work-api`, base: 'develop' }),
     client: tf.recipes.pancakeClient({ path: `${work}/pancake-work-client` }),
+    web: tf.recipes.pancakeWeb({ path: `${work}/pancake-work-web` }),
     peanut: {
       path: '~/workspace/personal/peanut',
       base: 'main',
